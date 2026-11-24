@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass
 import logging
 import math
@@ -13,10 +14,12 @@ import tempfile
 import unicodedata
 from typing import Any
 
+import aiohttp
 from google import genai
 from google.genai import types
 
 LOGGER = logging.getLogger(__name__)
+INTERACTIONS_API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
 SAMPLE_RATE = 24000
 FEMALE_VOICES = ["Kore", "Aoede", "Leda", "Zephyr"]
@@ -450,17 +453,73 @@ RESEARCH:
 {research_text}
 """
 
-    def _gen_script() -> str:
-        resp = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=script_prompt,
-            config=types.GenerateContentConfig(
-                tools=[types.Tool(google_search=types.GoogleSearch())],
-            ),
-        )
-        return (resp.text or "").strip()
+    async def _gen_script_async() -> str:
+        last_err: Exception | None = None
+        # 1. Try generate_content with active models (with Google Search grounding, then plain fallback)
+        for text_model in ("gemini-4-hydrogen", "gemini-3.8-flash"):
+            for use_search in (True, False):
+                try:
+                    def _call_sync(m: str = text_model, search: bool = use_search) -> str:
+                        cfg = (
+                            types.GenerateContentConfig(
+                                tools=[types.Tool(google_search=types.GoogleSearch())],
+                            )
+                            if search
+                            else None
+                        )
+                        resp = client.models.generate_content(
+                            model=m,
+                            contents=script_prompt,
+                            config=cfg,
+                        )
+                        return (resp.text or "").strip()
 
-    script_text = await asyncio.to_thread(_gen_script)
+                    txt = await asyncio.to_thread(_call_sync)
+                    if txt:
+                        return txt
+                except Exception as err:
+                    last_err = err
+                    LOGGER.warning("Script generation failed (%s, search=%s): %s", text_model, use_search, err)
+
+        # 2. Fallback to Interactions API (recommended for gemini-3.8-flash / gemini-4-hydrogen)
+        async with aiohttp.ClientSession() as http:
+            for text_model in ("gemini-3.8-flash", "gemini-4-hydrogen"):
+                try:
+                    async with http.post(
+                        INTERACTIONS_API_URL,
+                        headers={
+                            "Content-Type": "application/json",
+                            "x-goog-api-key": api_key,
+                            "Api-Revision": "2026-05-20",
+                        },
+                        json={
+                            "model": text_model,
+                            "input": [{"type": "text", "text": script_prompt}],
+                            "store": False,
+                        },
+                        timeout=aiohttp.ClientTimeout(total=90),
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            for step in data.get("steps") or []:
+                                for item in step.get("content") or []:
+                                    if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+                                        return item["text"].strip()
+                            for out_item in data.get("outputs") or []:
+                                if isinstance(out_item, dict) and isinstance(out_item.get("text"), str) and out_item["text"].strip():
+                                        return out_item["text"].strip()
+                        else:
+                            err_body = await resp.text()
+                            last_err = RuntimeError(f"Interactions API {resp.status}: {err_body[:300]}")
+                except Exception as err:
+                    last_err = err
+                    LOGGER.warning("Interactions script fallback failed (%s): %s", text_model, err)
+
+        if last_err:
+            raise last_err
+        return ""
+
+    script_text = await _gen_script_async()
     turns = parse_script_turns(script_text, station)
     if not turns:
         raise RuntimeError(f"Failed to parse radio script for station {station_name}")
@@ -468,45 +527,110 @@ RESEARCH:
     # Synthesize each turn in parallel (max 4 workers)
     sem = asyncio.Semaphore(4)
     is_ro = lang.lower().startswith("ro")
+    tts_errors: list[str] = []
 
-    async def _synth_turn(turn: ScriptTurn) -> bytes | None:
-        gender_word = "adult female" if turn.gender == "Female" else "adult male"
-        prompt_hint = (
-            f"Speak naturally in Romanian as an {gender_word} speaker ({turn.speaker})"
-            if is_ro
-            else f"Speak naturally as an {gender_word} speaker ({turn.speaker})"
-        )
-        async with sem:
-            for attempt in range(2):
-                try:
-                    def _call_tts() -> bytes | None:
-                        r = client.models.generate_content(
-                            model="gemini-2.5-flash-preview-tts",
-                            contents=f"{prompt_hint}: {turn.text}",
-                            config=types.GenerateContentConfig(
-                                response_modalities=["AUDIO"],
-                                speech_config=types.SpeechConfig(
-                                    voice_config=types.VoiceConfig(
-                                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=turn.voice)
-                                    )
-                                ),
-                            ),
-                        )
-                        for cand in r.candidates or []:
-                            for part in (cand.content.parts if cand.content else []):
-                                if part.inline_data and part.inline_data.data:
-                                    return _strip_wav_header(part.inline_data.data)
-                        return None
+    async with aiohttp.ClientSession() as tts_http:
+        async def _synth_turn(turn: ScriptTurn) -> bytes | None:
+            gender_word = "adult female" if turn.gender == "Female" else "adult male"
+            style_desc = (
+                f"{gender_word} phone caller ({turn.speaker}), natural conversational voice"
+                if turn.is_caller
+                else f"{gender_word} radio host ({turn.speaker}), warm clear studio broadcaster"
+            )
+            prompt_hint = (
+                f"Speak naturally in Romanian as an {gender_word} speaker ({turn.speaker})"
+                if is_ro
+                else f"Speak naturally as an {gender_word} speaker ({turn.speaker})"
+            )
+            async with sem:
+                for attempt in range(2):
+                    # 1. Interactions API with modern Gemini TTS models
+                    for tts_model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
+                        try:
+                            async with tts_http.post(
+                                INTERACTIONS_API_URL,
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "x-goog-api-key": api_key,
+                                    "Api-Revision": "2026-05-20",
+                                },
+                                json={
+                                    "model": tts_model,
+                                    "input": [
+                                        {
+                                            "type": "text",
+                                            "text": turn.text,
+                                            "annotations": [
+                                                {
+                                                    "type": "speech_metadata",
+                                                    "style": style_desc,
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                    "response_format": {"type": "audio"},
+                                    "generation_config": {
+                                        "speech_config": [{"language": lang, "voice": turn.voice}],
+                                    },
+                                    "store": False,
+                                },
+                                timeout=aiohttp.ClientTimeout(total=60),
+                            ) as resp:
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    for step in data.get("steps") or []:
+                                        for item in step.get("content") or []:
+                                            if not isinstance(item, dict):
+                                                continue
+                                            if (
+                                                item.get("type") == "audio"
+                                                or str(item.get("mime_type") or "").startswith("audio/")
+                                            ) and isinstance(item.get("data"), str):
+                                                raw = _strip_wav_header(base64.b64decode(item["data"]))
+                                                if raw:
+                                                    return raw
+                                else:
+                                    err_txt = await resp.text()
+                                    tts_errors.append(f"{tts_model} HTTP {resp.status}: {err_txt[:200]}")
+                        except Exception as err:
+                            tts_errors.append(f"{tts_model}: {err}")
 
-                    pcm = await asyncio.to_thread(_call_tts)
-                    if pcm:
-                        return pcm
-                except Exception as err:
-                    LOGGER.warning("TTS turn %s failed (attempt %s): %s", turn.index, attempt + 1, err)
+                    # 2. Fallback via generateContent on active TTS models
+                    for tts_model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
+                        try:
+                            def _call_tts(m: str = tts_model) -> bytes | None:
+                                r = client.models.generate_content(
+                                    model=m,
+                                    contents=f"{prompt_hint}: {turn.text}",
+                                    config=types.GenerateContentConfig(
+                                        response_modalities=["AUDIO"],
+                                        speech_config=types.SpeechConfig(
+                                            voice_config=types.VoiceConfig(
+                                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=turn.voice)
+                                            )
+                                        ),
+                                    ),
+                                )
+                                for cand in r.candidates or []:
+                                    for part in (cand.content.parts if cand.content else []):
+                                        if part.inline_data and part.inline_data.data:
+                                            return _strip_wav_header(part.inline_data.data)
+                                return None
+
+                            pcm = await asyncio.to_thread(_call_tts)
+                            if pcm:
+                                return pcm
+                        except Exception as err:
+                            tts_errors.append(f"{tts_model} gc: {err}")
+                            LOGGER.warning("TTS turn %s failed (attempt %s, %s): %s", turn.index, attempt + 1, tts_model, err)
                     await asyncio.sleep(0.8 * (attempt + 1))
-        return None
+            return None
 
-    turn_pcms = await asyncio.gather(*(_synth_turn(t) for t in turns))
+        turn_pcms = await asyncio.gather(*(_synth_turn(t) for t in turns))
+
+    if not any(turn_pcms):
+        detail = tts_errors[-1] if tts_errors else "No audio returned by TTS API"
+        raise RuntimeError(f"Failed to synthesize speech turns: {detail}")
 
     ambient_style = str(audio_mix.get("ambientStyle") or "ambient")
     ambient_vol = float(audio_mix.get("ambientVolume") if audio_mix.get("ambientVolume") is not None else 0.2)
