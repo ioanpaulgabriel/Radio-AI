@@ -1,0 +1,635 @@
+"""Script generation, gendered TTS synthesis, and 3-layer ffmpeg audio mixing for Music Assistant."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import logging
+import math
+import os
+import re
+import struct
+import tempfile
+import unicodedata
+from typing import Any
+
+from google import genai
+from google.genai import types
+
+LOGGER = logging.getLogger(__name__)
+
+SAMPLE_RATE = 24000
+FEMALE_VOICES = ["Kore", "Aoede", "Leda", "Zephyr"]
+MALE_VOICES = ["Charon", "Fenrir", "Orus"]
+
+KNOWN_MALE_NAMES = {
+    "mihai", "ion", "ioan", "vasile", "gheorghe", "andrei", "alexandru", "alex",
+    "paul", "dan", "daniel", "cristian", "cristi", "marius", "florin", "bogdan",
+    "radu", "george", "stefan", "vlad", "adrian", "gabriel", "alin", "claudiu",
+    "catalin", "ciprian", "cosmin", "sorin", "mircea", "razvan", "robert", "tudor",
+    "victor", "valentin", "viorel", "nicolae", "nicu", "constantin", "costel",
+    "dumitru", "emil", "eugen", "filip", "horia", "horea", "iulian", "laurentiu",
+    "liviu", "lucian", "marcel", "marian", "matei", "petru", "petre", "rares",
+    "remus", "sebastian", "sergiu", "silviu", "teodor", "traian", "luca", "toma",
+    "marcus", "sam", "raj", "jordan", "john", "david", "michael", "james", "tom",
+}
+
+KNOWN_FEMALE_NAMES = {
+    "maria", "elena", "ana", "ioana", "andreea", "alexandra", "cristina", "mihaela",
+    "gabriela", "daniela", "laura", "alina", "carmen", "oana", "raluca", "simona",
+    "diana", "roxana", "irina", "paula", "adriana", "anca", "bianca", "camelia",
+    "claudia", "corina", "delia", "denisa", "doina", "ecaterina", "florentina",
+    "georgiana", "ileana", "iulia", "larisa", "lidia", "liliana", "loredana",
+    "lucia", "madalina", "monica", "nicoleta", "ramona", "rodica", "silvia",
+    "sorina", "stefania", "teodora", "valentina", "veronica", "victoria",
+    "sarah", "chloe", "emily", "emma", "sophia", "olivia", "maya", "priya",
+}
+
+
+def _ascii_lower(val: str) -> str:
+    nfkd = unicodedata.normalize("NFD", val or "")
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
+
+
+def infer_speaker_gender(speaker: str, tag_gender: str | None = None) -> str:
+    tokens = [t for t in re.split(r"[^a-z]+", _ascii_lower(speaker)) if t]
+    for tok in tokens:
+        if tok in KNOWN_MALE_NAMES:
+            return "Male"
+        if tok in KNOWN_FEMALE_NAMES:
+            return "Female"
+    if tag_gender in ("Male", "Female"):
+        return tag_gender
+    for tok in tokens:
+        if tok not in {"caller", "interlocutor", "cetatean", "localnic", "invitat"}:
+            if tok.endswith("a") and len(tok) >= 3:
+                return "Female"
+            break
+    return "Male"
+
+
+@dataclass
+class ScriptTurn:
+    index: int
+    speaker: str
+    text: str
+    voice: str
+    gender: str
+    is_caller: bool
+    news_break_before: bool = False
+
+
+def _strip_wav_header(buf: bytes) -> bytes:
+    if len(buf) >= 44 and buf[:4] == b"RIFF" and buf[8:12] == b"WAVE":
+        idx = buf.find(b"data")
+        if idx != -1 and idx + 8 <= len(buf):
+            size = struct.unpack_from("<I", buf, idx + 4)[0]
+            start = idx + 8
+            return buf[start : min(len(buf), start + size)]
+        return buf[44:]
+    return buf
+
+
+def _build_wav_bytes(pcm16_mono: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
+    even_len = len(pcm16_mono) - (len(pcm16_mono) % 2)
+    pcm = pcm16_mono[:even_len]
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(pcm),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate * 2,
+        2,
+        16,
+        b"data",
+        len(pcm),
+    )
+    return header + pcm
+
+
+def _pcm_to_floats(pcm: bytes) -> list[float]:
+    count = len(pcm) // 2
+    if count == 0:
+        return []
+    return [s / 32768.0 for s in struct.unpack_from(f"<{count}h", pcm)]
+
+
+def _floats_to_pcm(samples: list[float]) -> bytes:
+    if not samples:
+        return b""
+    ints = [max(-32767, min(32767, int(round(s * 32767.0)))) for s in samples]
+    return struct.pack(f"<{len(ints)}h", *ints)
+
+
+def _synthesize_ambient_bed(seconds: float, style: str) -> bytes:
+    total = int(SAMPLE_RATE * seconds)
+    base_freq = 146.83 if style == "party" else 130.81 if style in ("lofi", "ambient") else 110.0
+    chords = [
+        (base_freq, base_freq * 1.25, base_freq * 1.5),
+        (base_freq * 1.122, base_freq * 1.335, base_freq * 1.68),
+        (base_freq * 0.89, base_freq * 1.122, base_freq * 1.335),
+    ]
+    out: list[float] = []
+    bar_samples = SAMPLE_RATE * 4
+    for i in range(total):
+        t = i / SAMPLE_RATE
+        bar_idx = (i // bar_samples) % len(chords)
+        bar_pos = (i % bar_samples) / bar_samples
+        env = math.sin(min(1.0, bar_pos * 5.0) * math.pi / 2.0) * math.sin(
+            min(1.0, (1.0 - bar_pos) * 5.0) * math.pi / 2.0
+        )
+        val = 0.0
+        for f in chords[bar_idx]:
+            val += math.sin(2.0 * math.pi * f * t) * 0.25
+            val += math.sin(2.0 * math.pi * f * 2.0 * t) * 0.07
+        if style == "party":
+            beat_pos = (t * 2.0) % 1.0
+            kick = math.sin(2.0 * math.pi * (55.0 + 45.0 * math.exp(-beat_pos * 18.0)) * t) * math.exp(-beat_pos * 12.0)
+            val += kick * 0.35
+        elif style == "comedy":
+            pluck_pos = (t * 2.5) % 1.0
+            val += math.sin(2.0 * math.pi * base_freq * 3.0 * t) * math.exp(-pluck_pos * 9.0) * 0.22
+        out.append(max(-0.95, min(0.95, val * env * 0.22)))
+    return _floats_to_pcm(out)
+
+
+def _synthesize_interlude_pcm(seconds: float, style: str) -> bytes:
+    total = int(SAMPLE_RATE * seconds)
+    prog = [
+        ((261.63, 329.63, 392.00, 493.88), 130.81, (523.25, 659.25, 587.33, 493.88)),
+        ((220.00, 261.63, 329.63, 392.00), 110.00, (440.00, 523.25, 493.88, 440.00)),
+        ((174.61, 220.00, 261.63, 329.63), 87.31, (349.23, 440.00, 392.00, 349.23)),
+        ((196.00, 246.94, 293.66, 349.23), 98.00, (392.00, 493.88, 440.00, 392.00)),
+    ]
+    bar_samples = int(SAMPLE_RATE * 2.0)
+    note_samples = bar_samples // 4
+    out: list[float] = []
+    for i in range(total):
+        t = i / SAMPLE_RATE
+        bar_idx = (i // bar_samples) % len(prog)
+        bar_pos = (i % bar_samples) / bar_samples
+        note_idx = ((i % bar_samples) // note_samples) % 4
+        note_pos = ((i % bar_samples) % note_samples) / note_samples
+        chord, bass_f, mel = prog[bar_idx]
+        vib = 1.0 + 0.004 * math.sin(2.0 * math.pi * 5.2 * t)
+        pad_env = math.sin(min(1.0, bar_pos * 6.0) * math.pi / 2.0) * math.sin(
+            min(1.0, (1.0 - bar_pos) * 6.0) * math.pi / 2.0
+        )
+        strings = sum(math.sin(2.0 * math.pi * f * vib * t) * 0.14 for f in chord)
+        bass = math.sin(2.0 * math.pi * bass_f * t) * math.exp(-bar_pos * 3.0) * 0.24
+        mel_f = mel[note_idx]
+        mel_env = min(1.0, note_pos * 12.0) * math.exp(-note_pos * 2.4)
+        lead = math.sin(2.0 * math.pi * mel_f * vib * t) * mel_env * 0.24
+        if style == "party_dance":
+            beat_pos = (t * 2.1) % 1.0
+            lead += math.sin(2.0 * math.pi * 62.0 * t) * math.exp(-beat_pos * 14.0) * 0.35
+        out.append(max(-0.95, min(0.95, (strings * pad_env + bass + lead) * 0.55)))
+    return _floats_to_pcm(out)
+
+
+def _synthesize_ambience_pcm(seconds: float, mode: str) -> bytes:
+    if mode == "none":
+        return b"\x00" * (int(SAMPLE_RATE * seconds) * 2)
+    total = int(SAMPLE_RATE * seconds)
+    seed = 987654321
+    lp = 0.0
+    bp = 0.0
+    out: list[float] = []
+    for i in range(total):
+        t = i / SAMPLE_RATE
+        seed = (1664525 * seed + 1013904223) & 0xFFFFFFFF
+        noise = (seed / 2147483648.0) - 1.0
+        lp += 0.045 * (noise - lp)
+        bp += 0.18 * (noise - lp - bp)
+        car_swell = (
+            0.35 * math.exp(-(((t % 5.5) - 2.6) ** 2) / 0.8)
+            + 0.25 * math.exp(-((((t + 2.3) % 7.2) - 3.3) ** 2) / 1.1)
+        )
+        horn = 0.0
+        if mode == "street" and 3.4 <= (t % 11.0) <= 3.65:
+            horn = (math.sin(2.0 * math.pi * 415.0 * t) + 0.7 * math.sin(2.0 * math.pi * 523.0 * t)) * 0.035
+        elif mode == "cafe":
+            car_swell = 0.18 + 0.08 * math.sin(2.0 * math.pi * 0.7 * t)
+        val = lp * (0.28 + car_swell * 0.45) + bp * 0.14 + horn
+        out.append(max(-0.9, min(0.9, val * 0.45)))
+    return _floats_to_pcm(out)
+
+
+def _slice_loop_pcm(src: bytes, target_samples: int, offset_samples: int = 0) -> bytes:
+    src_samples = len(src) // 2
+    if src_samples <= 0 or target_samples <= 0:
+        return b"\x00" * (max(0, target_samples) * 2)
+    out = bytearray(target_samples * 2)
+    fade_in = min(int(SAMPLE_RATE * 0.25), target_samples // 3)
+    fade_out = min(int(SAMPLE_RATE * 0.35), target_samples // 3)
+    for i in range(target_samples):
+        idx = (offset_samples + i) % src_samples
+        sample = struct.unpack_from("<h", src, idx * 2)[0]
+        gain = 1.0
+        if fade_in > 0 and i < fade_in:
+            gain = min(gain, i / fade_in)
+        if fade_out > 0 and i >= target_samples - fade_out:
+            gain = min(gain, max(0.0, (target_samples - 1 - i) / fade_out))
+        struct.pack_into("<h", out, i * 2, int(round(sample * gain)))
+    return bytes(out)
+
+
+def _mix_pcm(primary: bytes, bed: bytes, bed_gain: float) -> bytes:
+    n = min(len(primary), len(bed)) // 2
+    if n <= 0:
+        return primary
+    p_vals = struct.unpack_from(f"<{n}h", primary)
+    b_vals = struct.unpack_from(f"<{n}h", bed)
+    mixed = [
+        max(-32767, min(32767, int(round(p_vals[i] + b_vals[i] * bed_gain))))
+        for i in range(n)
+    ]
+    return struct.pack(f"<{n}h", *mixed) + primary[n * 2 :]
+
+
+async def _run_ffmpeg(args: list[str]) -> bool:
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        LOGGER.warning("ffmpeg failed (%s): %s", proc.returncode, stderr.decode(errors="ignore"))
+        return False
+    return True
+
+
+async def _apply_phone_filter_ffmpeg(pcm: bytes) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="ma_airadio_flt_") as tmpdir:
+        in_wav = os.path.join(tmpdir, "in.wav")
+        out_pcm = os.path.join(tmpdir, "out.pcm")
+        with open(in_wav, "wb") as f:
+            f.write(_build_wav_bytes(pcm, SAMPLE_RATE))
+        ok = await _run_ffmpeg([
+            "-i",
+            in_wav,
+            "-af",
+            "highpass=f=165,lowpass=f=3500,acompressor,volume=1.35",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "1",
+            out_pcm,
+        ])
+        if ok and os.path.exists(out_pcm):
+            with open(out_pcm, "rb") as f:
+                data = f.read()
+            if len(data) > 0:
+                return data
+    return pcm
+
+
+def parse_script_turns(script_text: str, station: dict[str, Any]) -> list[ScriptTurn]:
+    dj = station.get("dj") or {}
+    cohost = station.get("coHost") or {}
+    dj_name = str(dj.get("name") or "Paul").strip()
+    dj_voice = str(dj.get("voice") or "Orus").strip()
+    dj_gender = str(dj.get("gender") or infer_speaker_gender(dj_name)).strip()
+
+    cohost_enabled = bool(cohost.get("enabled", False))
+    cohost_name = str(cohost.get("name") or "").strip()
+    cohost_voice = str(cohost.get("voice") or "Kore").strip()
+    cohost_gender = str(cohost.get("gender") or infer_speaker_gender(cohost_name)).strip()
+
+    host_keys = {_ascii_lower(dj_name), "paul", "host", "moderator", "prezentator", "gazda", "dj"}
+    if cohost_enabled and cohost_name:
+        host_keys.add(_ascii_lower(cohost_name))
+
+    assigned_voices: dict[str, str] = {_ascii_lower(dj_name): dj_voice}
+    if cohost_enabled and cohost_name:
+        assigned_voices[_ascii_lower(cohost_name)] = cohost_voice
+
+    male_idx = 0
+    female_idx = 0
+    pending_break = False
+    turns: list[ScriptTurn] = []
+
+    for raw_line in (script_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("```"):
+            continue
+        if re.match(r"^\[(news_break|music_break|interlude|break|stire|muzica)\]$", line, re.I) or re.match(
+            r"^-{3,}$", line
+        ):
+            if turns:
+                pending_break = True
+            continue
+        if ":" not in line or line.index(":") > 40:
+            continue
+
+        speaker, text = line.split(":", 1)
+        speaker = speaker.strip().strip("*")
+        text = text.strip()
+        if not speaker or not text:
+            continue
+
+        tag_gender: str | None = None
+        if re.search(r"\[(Female|Woman|Femeie)\]", text, re.I):
+            tag_gender = "Female"
+            text = re.sub(r"\[(Female|Woman|Femeie)\]", "", text, flags=re.I).strip()
+        elif re.search(r"\[(Male|Man|Barbat|Bărbat)\]", text, re.I):
+            tag_gender = "Male"
+            text = re.sub(r"\[(Male|Man|Barbat|Bărbat)\]", "", text, flags=re.I).strip()
+
+        clean_text = re.sub(r"\[[^\]]*\]", "", text).strip()
+        if not clean_text:
+            continue
+
+        skey = _ascii_lower(speaker)
+        is_caller = skey not in host_keys
+        if skey == _ascii_lower(dj_name):
+            gender = dj_gender
+        elif cohost_enabled and cohost_name and skey == _ascii_lower(cohost_name):
+            gender = cohost_gender
+        else:
+            gender = infer_speaker_gender(speaker, tag_gender)
+
+        if skey not in assigned_voices:
+            if not is_caller:
+                assigned_voices[skey] = dj_voice if gender == dj_gender else cohost_voice
+            elif gender == "Female":
+                assigned_voices[skey] = FEMALE_VOICES[female_idx % len(FEMALE_VOICES)]
+                female_idx += 1
+            else:
+                assigned_voices[skey] = MALE_VOICES[male_idx % len(MALE_VOICES)]
+                male_idx += 1
+
+        turns.append(
+            ScriptTurn(
+                index=len(turns),
+                speaker=speaker,
+                text=clean_text,
+                voice=assigned_voices[skey],
+                gender=gender,
+                is_caller=is_caller,
+                news_break_before=pending_break,
+            )
+        )
+        pending_break = False
+
+    return turns
+
+
+async def generate_station_broadcast_mp3(
+    api_key: str,
+    station: dict[str, Any],
+    research_text: str,
+    output_mp3_path: str,
+    extra_interlude_files: list[str] | None = None,
+) -> str:
+    """Generate a full multi-speaker mixed MP3 broadcast for the configured MA station."""
+    client = genai.Client(api_key=api_key)
+
+    dj = station.get("dj") or {}
+    cohost = station.get("coHost") or {}
+    callers = station.get("callers") or {}
+    audio_mix = station.get("audioMix") or {}
+
+    station_name = str(station.get("name") or "AI Talk Radio")
+    station_type = str(station.get("stationType") or "Show")
+    lang = str(station.get("language") or "ro-RO")
+    duration_min = max(1, min(10, int(station.get("durationMinutes") or 4)))
+    target_words = max(240, min(900, duration_min * 125))
+    tone = str(station.get("tone") or "Informativ și captivant")
+    humor = str(station.get("humorLevel") or "subtle")
+    jingle_intro = str(station.get("jingleIntro") or "")
+    dj_name = str(dj.get("name") or "Paul")
+    dj_style = str(dj.get("style") or "Prezentator radio cald și clar")
+    cohost_enabled = bool(cohost.get("enabled", False))
+    cohost_name = str(cohost.get("name") or "Ioana")
+    cohost_style = str(cohost.get("style") or "Co-prezentator")
+
+    callers_enabled = bool(callers.get("enabled", True)) and int(callers.get("count") or 0) > 0
+    caller_names = ", ".join(callers.get("names") or ["Mihai", "Elena", "Vasile"])
+    caller_count = int(callers.get("count") or 3)
+
+    cohost_rule = (
+        f"- Co-Host in studio: {cohost_name} ({cohost.get('gender', 'Female')}, {cohost_style}). Alternate banter naturally with {dj_name}."
+        if cohost_enabled
+        else "- Single studio host."
+    )
+    caller_rule = (
+        f"- Include {caller_count} phone callers/interlocutors (prefer names from: {caller_names}). Prefix EVERY caller line with [Male] or [Female] matching their name."
+        if callers_enabled
+        else "- Do NOT include phone callers; keep it studio-only."
+    )
+
+    script_prompt = f"""You are writing a complete spoken radio broadcast for "{station_name}" (Format: {station_type}, Language: {lang}).
+Duration target: ~{duration_min} minutes (~{target_words} words).
+Tone: {tone}. Humor level: {humor}.
+Opening jingle/intro idea: {jingle_intro}
+Main DJ / Moderator: {dj_name} ({dj.get('gender', 'Male')}, {dj_style}).
+{cohost_rule}
+{caller_rule}
+
+Strict Formatting Rules:
+1. Write ONLY spoken dialogue lines in `{lang}` formatted as `SpeakerName: dialogue` (no markdown bullets or stage paragraphs).
+2. Divide the show into 2-3 news/topic/music segments and place `[NEWS_BREAK]` on its own line between segments so music plays between stories.
+3. Keep facts grounded strictly in the RESEARCH below (including live weather/time if present).
+
+RESEARCH:
+{research_text}
+"""
+
+    def _gen_script() -> str:
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=script_prompt,
+            config=types.GenerateContentConfig(
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+            ),
+        )
+        return (resp.text or "").strip()
+
+    script_text = await asyncio.to_thread(_gen_script)
+    turns = parse_script_turns(script_text, station)
+    if not turns:
+        raise RuntimeError(f"Failed to parse radio script for station {station_name}")
+
+    # Synthesize each turn in parallel (max 4 workers)
+    sem = asyncio.Semaphore(4)
+    is_ro = lang.lower().startswith("ro")
+
+    async def _synth_turn(turn: ScriptTurn) -> bytes | None:
+        gender_word = "adult female" if turn.gender == "Female" else "adult male"
+        prompt_hint = (
+            f"Speak naturally in Romanian as an {gender_word} speaker ({turn.speaker})"
+            if is_ro
+            else f"Speak naturally as an {gender_word} speaker ({turn.speaker})"
+        )
+        async with sem:
+            for attempt in range(2):
+                try:
+                    def _call_tts() -> bytes | None:
+                        r = client.models.generate_content(
+                            model="gemini-2.5-flash-preview-tts",
+                            contents=f"{prompt_hint}: {turn.text}",
+                            config=types.GenerateContentConfig(
+                                response_modalities=["AUDIO"],
+                                speech_config=types.SpeechConfig(
+                                    voice_config=types.VoiceConfig(
+                                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=turn.voice)
+                                    )
+                                ),
+                            ),
+                        )
+                        for cand in r.candidates or []:
+                            for part in (cand.content.parts if cand.content else []):
+                                if part.inline_data and part.inline_data.data:
+                                    return _strip_wav_header(part.inline_data.data)
+                        return None
+
+                    pcm = await asyncio.to_thread(_call_tts)
+                    if pcm:
+                        return pcm
+                except Exception as err:
+                    LOGGER.warning("TTS turn %s failed (attempt %s): %s", turn.index, attempt + 1, err)
+                    await asyncio.sleep(0.8 * (attempt + 1))
+        return None
+
+    turn_pcms = await asyncio.gather(*(_synth_turn(t) for t in turns))
+
+    ambient_style = str(audio_mix.get("ambientStyle") or "ambient")
+    ambient_vol = float(audio_mix.get("ambientVolume") if audio_mix.get("ambientVolume") is not None else 0.2)
+    interlude_style = str(audio_mix.get("interludeStyle") or "romanian_vintage")
+    interlude_secs = float(audio_mix.get("interludeDurationSec") or 8.0)
+    caller_filter = bool(audio_mix.get("callerPhoneFilter", True))
+    caller_ambience = str(audio_mix.get("callerAmbience") or "street")
+    caller_amb_vol = float(
+        audio_mix.get("callerAmbienceVolume") if audio_mix.get("callerAmbienceVolume") is not None else 0.42
+    )
+
+    ambient_bed = _synthesize_ambient_bed(30.0, ambient_style) if ambient_style != "none" else b""
+    ambience_bed = _synthesize_ambience_pcm(24.0, caller_ambience)
+    default_interlude = _synthesize_interlude_pcm(max(4.0, min(15.0, interlude_secs)), interlude_style)
+
+    # Decode optional real Music Assistant playlist tracks for interludes
+    decoded_ma_interludes: list[bytes] = []
+    if extra_interlude_files:
+        for track_path in extra_interlude_files[:3]:
+            with tempfile.TemporaryDirectory(prefix="ma_airadio_trk_") as tdir:
+                out_pcm = os.path.join(tdir, "trk.pcm")
+                ok = await _run_ffmpeg([
+                    "-ss",
+                    "15",
+                    "-t",
+                    str(int(interlude_secs)),
+                    "-i",
+                    track_path,
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    str(SAMPLE_RATE),
+                    "-ac",
+                    "1",
+                    out_pcm,
+                ])
+                if ok and os.path.exists(out_pcm):
+                    with open(out_pcm, "rb") as tf:
+                        data = tf.read()
+                    if len(data) > SAMPLE_RATE * 2:
+                        decoded_ma_interludes.append(data)
+
+    break_indices = {t.index for t in turns if t.index > 0 and t.news_break_before}
+    if not break_indices and len(turns) >= 6:
+        host_cands = [t.index for t in turns[3:-1] if not t.is_caller]
+        if host_cands:
+            mid = len(turns) // 2
+            break_indices.add(min(host_cands, key=lambda idx: abs(idx - mid)))
+
+    chunks: list[bytes] = []
+    host_offset = 0
+    interlude_idx = 0
+    pause_samples = int(SAMPLE_RATE * 0.32)
+
+    if ambient_bed:
+        lead_samples = int(SAMPLE_RATE * 0.8)
+        lead_slice = _slice_loop_pcm(ambient_bed, lead_samples, 0)
+        chunks.append(_mix_pcm(b"\x00" * (lead_samples * 2), lead_slice, max(0.1, ambient_vol + 0.04)))
+        host_offset += lead_samples
+
+    for i, turn in enumerate(turns):
+        raw_pcm = turn_pcms[i]
+        if i in break_indices and interlude_style != "none":
+            chunks.append(b"\x00" * (int(SAMPLE_RATE * 0.3) * 2))
+            if decoded_ma_interludes:
+                src_song = decoded_ma_interludes[interlude_idx % len(decoded_ma_interludes)]
+            else:
+                src_song = default_interlude
+            song_samples = int(SAMPLE_RATE * interlude_secs)
+            song_slice = _slice_loop_pcm(src_song, song_samples, interlude_idx * SAMPLE_RATE * 4)
+            chunks.append(_mix_pcm(b"\x00" * (song_samples * 2), song_slice, 0.85))
+            chunks.append(b"\x00" * (int(SAMPLE_RATE * 0.3) * 2))
+            interlude_idx += 1
+
+        if not raw_pcm:
+            chunks.append(b"\x00" * (SAMPLE_RATE * 2))
+            continue
+
+        turn_samples = len(raw_pcm) // 2
+        if turn.is_caller:
+            amb_slice = _slice_loop_pcm(ambience_bed, turn_samples, i * 97000)
+            mixed = _mix_pcm(raw_pcm, amb_slice, caller_amb_vol)
+            processed = await _apply_phone_filter_ffmpeg(mixed) if caller_filter else mixed
+            chunks.append(processed)
+            if i < len(turns) - 1:
+                chunks.append(b"\x00" * (pause_samples * 2))
+        else:
+            if ambient_bed:
+                amb_slice = _slice_loop_pcm(ambient_bed, turn_samples, host_offset)
+                chunks.append(_mix_pcm(raw_pcm, amb_slice, ambient_vol))
+                host_offset += turn_samples
+                if i < len(turns) - 1:
+                    p_slice = _slice_loop_pcm(ambient_bed, pause_samples, host_offset)
+                    chunks.append(_mix_pcm(b"\x00" * (pause_samples * 2), p_slice, ambient_vol * 0.8))
+                    host_offset += pause_samples
+            else:
+                chunks.append(raw_pcm)
+                if i < len(turns) - 1:
+                    chunks.append(b"\x00" * (pause_samples * 2))
+
+    master_pcm = b"".join(chunks)
+    if not master_pcm:
+        raise RuntimeError("No speech segments synthesized.")
+
+    os.makedirs(os.path.dirname(output_mp3_path), exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ma_airadio_enc_") as tmpdir:
+        wav_path = os.path.join(tmpdir, "master.wav")
+        with open(wav_path, "wb") as wf:
+            wf.write(_build_wav_bytes(master_pcm, SAMPLE_RATE))
+        ok = await _run_ffmpeg([
+            "-i",
+            wav_path,
+            "-af",
+            "afade=t=in:st=0:d=0.4",
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            output_mp3_path,
+        ])
+        if not ok or not os.path.exists(output_mp3_path):
+            raise RuntimeError("Failed to encode broadcast MP3 via ffmpeg")
+
+    return output_mp3_path

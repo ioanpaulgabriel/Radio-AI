@@ -1,0 +1,269 @@
+[
+  {
+    "id": "miroslava-stiri",
+    "name": "Știrile comunității Miroslava",
+    "stationType": "Stiri",
+    "slogan": "Vocea comunității din Miroslava, mereu aproape de oameni",
+    "language": "ro-RO",
+    "city": "Miroslava, Iasi",
+    "includeWeather": true,
+    "durationMinutes": 4,
+    "refreshMinutes": 120,
+    "tone": "Informativ, cald, apropiat de comunitate",
+    "humorLevel": "subtle",
+    "dj": {
+      "name": "Paul",
+      "gender": "Male",
+      "voice": "Orus",
+      "style": "Prezentator radio cald, clar, profesionist"
+    },
+    "coHost": {
+      "enabled": false,
+      "name": "Ioana",
+      "gender": "Female",
+      "voice": "Kore",
+      "style": "Co-prezentatoare energică"
+    },
+    "callers": {
+      "enabled": true,
+      "count": 3,
+      "genderMix": "balanced",
+      "names": ["Mihai", "Elena", "Vasile", "Maria"]
+    },
+    "sources": [
+      {
+        "id": "src-miroslava-web",
+        "type": "website",
+        "label": "Primăria Miroslava",
+        "value": "https://www.primariamiroslava.ro"
+      },
+      {
+        "id": "src-miroslava-fb",
+        "type": "facebook",
+        "label": "Comunitatea Miroslava Facebook",
+        "value": "https://www.facebook.com/PrimariaComuneiMiroslava"
+      },
+      {
+        "id": "src-miroslava-topic",
+        "type": "topic",
+        "label": "Subiecte locale",
+        "value": "Știri locale comuna Miroslava Iași, proiecte, drumuri, școli, evenimente comunitare"
+      }
+    ],
+    "audioMix": {
+      "ambientStyle": "news",
+      "ambientVolume": 0.2,
+      "interludeStyle": "romanian_vintage",
+      "interludeMaPlaylist": "",
+      "interludeDurationSec": 8,
+      "callerPhoneFilter": true,
+      "callerAmbience": "street",
+      "callerAmbienceVolume": 0.44
+    },
+    "jingleIntro": "Ascultați Știrile comunității Miroslava — informații locale, voci din comună și muzică ușoară românească."
+  },
+  {
+    "id": "matinal-umoristic",
+    "name": "Radio Zâmbet — Matinal Umoristic",
+    "stationType": "Umoristic",
+    "slogan": "Cafeaua de dimineață cu glume, satiră și bună dispoziție",
+    "language": "ro-RO",
+    "city": "Bucuresti",
+    "includeWeather": true,
+    "durationMinutes": 4,
+    "refreshMinutes": 90,
+    "tone": "Amuzant, autoironic, plin de poante și replici spumoase",
+    "humorLevel": "high",
+    "dj": {
+      "name": "Radu",
+      "gender": "Male",
+      "voice": "Fenrir",
+      "style": "Comediant radio carismatic, râde ușor, ritm alert"
+    },
+    "coHost": {
+      "enabled": true,
+      "name": "Andreea",
+      "gender": "Female",
+      "voice": "Aoede",
+      "style": "Co-prezentatoare spirituală cu replici rapide și ironie fină"
+    },
+    "callers": {
+      "enabled": true,
+      "count": 2,
+      "genderMix": "balanced",
+      "names": ["Gheorghe", "Cristina", "Dan"]
+    },
+    "sources": [
+      {
+        "id": "src-humor-topic",
+        "type": "topic",
+        "label": "Teme de viață cotidiană",
+        "value": "Trafic, vecini, facturi, cafeaua de dimineață, întâmplări haioase din oraș, știri ușoare de lifestyle"
+      }
+    ],
+    "audioMix": {
+      "ambientStyle": "comedy",
+      "ambientVolume": 0.18,
+      "interludeStyle": "retro_80s",
+      "interludeMaPlaylist": "",
+      "interludeDurationSec": 8,
+      "callerPhoneFilter": true,
+      "callerAmbience": "cafe",
+      "callerAmbienceVolume": 0.36
+    },
+    "jingleIntro": "Bună dimineața la Radio Zâmbet! Râdem împreună de știrile zilei."
+  },
+  {
+    "id": "party-nonstop",
+    "name": "Club Energy — Party Radio",
+    "stationType": "Party",
+    "slogan": "Mix non-stop, dedicații și energie de weekend",
+    "language": "ro-RO",
+    "city": "Cluj-Napoca",
+    "includeWeather": false,
+    "durationMinutes": 3,
+    "refreshMinutes": 60,
+    "tone": "Electrizant, entuziast, atmosferă de club și petrecere",
+    "humorLevel": "medium",
+    "dj": {
+      "name": "Alex",
+      "gender": "Male",
+      "voice": "Charon",
+      "style": "MC și DJ de club plin de energie"
+    },
+    "coHost": {
+      "enabled": true,
+      "name": "Diana",
+      "gender": "Female",
+      "voice": "Zephyr",
+      "style": "Co-host energică de festival, anunță dedicații"
+    },
+    "callers": {
+      "enabled": true,
+      "count": 2,
+      "genderMix": "balanced",
+      "names": ["Vlad", "Ioana"]
+    },
+    "sources": [
+      {
+        "id": "src-party-topic",
+        "type": "topic",
+        "label": "Atmosferă & dedicații",
+        "value": "Hituri dance, dedicații pentru prieteni, energie de petrecere, top piese de club și festivaluri"
+      }
+    ],
+    "audioMix": {
+      "ambientStyle": "party",
+      "ambientVolume": 0.26,
+      "interludeStyle": "party_dance",
+      "interludeMaPlaylist": "Party Mix",
+      "interludeDurationSec": 8,
+      "callerPhoneFilter": true,
+      "callerAmbience": "street",
+      "callerAmbienceVolume": 0.4
+    },
+    "jingleIntro": "Dă volumul la maximum! Începe Club Energy Party Radio!"
+  },
+  {
+    "id": "music-curator-retro",
+    "name": "Retro Nostalgia — Music & Stories",
+    "stationType": "Music",
+    "slogan": "Poveștile din spatele șlagărelor și muzica ușoară românească",
+    "language": "ro-RO",
+    "city": "Iasi",
+    "includeWeather": false,
+    "durationMinutes": 4,
+    "refreshMinutes": 180,
+    "tone": "Nostalgic, cald, pasionat de istoria muzicii",
+    "humorLevel": "none",
+    "dj": {
+      "name": "Elena",
+      "gender": "Female",
+      "voice": "Leda",
+      "style": "Realizatoare radio sensibilă, voce caldă de seară"
+    },
+    "coHost": {
+      "enabled": false,
+      "name": "Paul",
+      "gender": "Male",
+      "voice": "Orus",
+      "style": "Moderator clasic"
+    },
+    "callers": {
+      "enabled": true,
+      "count": 2,
+      "genderMix": "balanced",
+      "names": ["Mihai", "Maria"]
+    },
+    "sources": [
+      {
+        "id": "src-music-topic",
+        "type": "topic",
+        "label": "Istoria muzicii",
+        "value": "Povești despre muzica ușoară românească clasică, festivalul Mamaia, șlagăre anii 70-80 și artiști legendari"
+      }
+    ],
+    "audioMix": {
+      "ambientStyle": "lofi",
+      "ambientVolume": 0.22,
+      "interludeStyle": "romanian_vintage",
+      "interludeMaPlaylist": "",
+      "interludeDurationSec": 10,
+      "callerPhoneFilter": true,
+      "callerAmbience": "street",
+      "callerAmbienceVolume": 0.35
+    },
+    "jingleIntro": "Bine ați venit la Retro Nostalgia, locul unde fiecare melodie are o poveste."
+  },
+  {
+    "id": "talk-show-debatere",
+    "name": "Forum Live — Talk Show & Dezbatere",
+    "stationType": "Show",
+    "slogan": "Idei, opinii directe și ascultători în direct",
+    "language": "ro-RO",
+    "city": "Timisoara",
+    "includeWeather": true,
+    "durationMinutes": 5,
+    "refreshMinutes": 120,
+    "tone": "Analitic, echilibrat, dialog viu cu ascultătorii",
+    "humorLevel": "subtle",
+    "dj": {
+      "name": "Paul",
+      "gender": "Male",
+      "voice": "Orus",
+      "style": "Moderator radio incisiv dar echilibrat"
+    },
+    "coHost": {
+      "enabled": false,
+      "name": "Roxana",
+      "gender": "Female",
+      "voice": "Kore",
+      "style": "Analistă invitată"
+    },
+    "callers": {
+      "enabled": true,
+      "count": 3,
+      "genderMix": "balanced",
+      "names": ["Andrei", "Laura", "Cristian"]
+    },
+    "sources": [
+      {
+        "id": "src-show-topic",
+        "type": "topic",
+        "label": "Dezbatere tehnologie & societate",
+        "value": "Inteligența artificială în viața de zi cu zi, orașe inteligente, educație și muncă remote"
+      }
+    ],
+    "audioMix": {
+      "ambientStyle": "ambient",
+      "ambientVolume": 0.19,
+      "interludeStyle": "jazz_lounge",
+      "interludeMaPlaylist": "",
+      "interludeDurationSec": 8,
+      "callerPhoneFilter": true,
+      "callerAmbience": "street",
+      "callerAmbienceVolume": 0.42
+    },
+    "jingleIntro": "Sunteți în direct la Forum Live. Telefonul ascultătorilor este deschis!"
+  }
+]

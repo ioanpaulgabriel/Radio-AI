@@ -1,0 +1,15 @@
+{
+  "type": "music",
+  "domain": "ai_talk_radio",
+  "name": "AI Talk Radio Studio",
+  "description": "Configurable multi-station AI Radio provider supporting News, Music, Talk Show, Comedy, Party and custom stations with selectable DJ voices, website/Facebook/RSS sources, live local weather, ambient DJ beds, street-noise caller lines, and Music Assistant playlist interludes.",
+  "codeowners": ["@ai-talk-radio"],
+  "requirements": [
+    "google-genai>=1.0.0",
+    "aiohttp>=3.9.0",
+    "beautifulsoup4>=4.12.0"
+  ],
+  "documentation": "https://github.com/music-assistant/server",
+  "multi_instance": true,
+  "builtin": false
+}
