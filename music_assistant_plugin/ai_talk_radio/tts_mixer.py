@@ -392,6 +392,191 @@ def parse_script_turns(script_text: str, station: dict[str, Any]) -> list[Script
     return turns
 
 
+async def _generate_script_text(
+    client: genai.Client,
+    api_key: str,
+    script_prompt: str,
+) -> str:
+    """Generate radio script text using active Gemini models with Interactions fallback."""
+    last_err: Exception | None = None
+    for text_model in ("gemini-4-hydrogen", "gemini-3.8-flash"):
+        for use_search in (True, False):
+            try:
+                def _call_sync(m: str = text_model, search: bool = use_search) -> str:
+                    cfg = (
+                        types.GenerateContentConfig(
+                            tools=[types.Tool(google_search=types.GoogleSearch())],
+                        )
+                        if search
+                        else None
+                    )
+                    resp = client.models.generate_content(
+                        model=m,
+                        contents=script_prompt,
+                        config=cfg,
+                    )
+                    return (resp.text or "").strip()
+
+                txt = await asyncio.to_thread(_call_sync)
+                if txt:
+                    return txt
+            except Exception as err:
+                last_err = err
+                LOGGER.warning("Script generation failed (%s, search=%s): %s", text_model, use_search, err)
+
+    async with aiohttp.ClientSession() as http:
+        for text_model in ("gemini-3.8-flash", "gemini-4-hydrogen"):
+            try:
+                async with http.post(
+                    INTERACTIONS_API_URL,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key,
+                        "Api-Revision": "2026-05-20",
+                    },
+                    json={
+                        "model": text_model,
+                        "input": [{"type": "text", "text": script_prompt}],
+                        "store": False,
+                    },
+                    timeout=aiohttp.ClientTimeout(total=90),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for step in data.get("steps") or []:
+                            for item in step.get("content") or []:
+                                if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+                                    return item["text"].strip()
+                        for out_item in data.get("outputs") or []:
+                            if isinstance(out_item, dict) and isinstance(out_item.get("text"), str) and out_item["text"].strip():
+                                return out_item["text"].strip()
+                    else:
+                        err_body = await resp.text()
+                        last_err = RuntimeError(f"Interactions API {resp.status}: {err_body[:300]}")
+            except Exception as err:
+                last_err = err
+                LOGGER.warning("Interactions script fallback failed (%s): %s", text_model, err)
+
+    if last_err:
+        raise last_err
+    return ""
+
+
+async def _synthesize_turns_pcm(
+    client: genai.Client,
+    api_key: str,
+    turns: list[ScriptTurn],
+    lang: str,
+) -> list[bytes | None]:
+    """Synthesize each dialogue turn concurrently using modern Gemini TTS models."""
+    sem = asyncio.Semaphore(4)
+    is_ro = lang.lower().startswith("ro")
+    tts_errors: list[str] = []
+
+    async with aiohttp.ClientSession() as tts_http:
+        async def _synth_turn(turn: ScriptTurn) -> bytes | None:
+            gender_word = "adult female" if turn.gender == "Female" else "adult male"
+            style_desc = (
+                f"{gender_word} phone caller ({turn.speaker}), natural conversational voice"
+                if turn.is_caller
+                else f"{gender_word} radio host ({turn.speaker}), warm clear studio broadcaster"
+            )
+            prompt_hint = (
+                f"Speak naturally in Romanian as an {gender_word} speaker ({turn.speaker})"
+                if is_ro
+                else f"Speak naturally as an {gender_word} speaker ({turn.speaker})"
+            )
+            async with sem:
+                for attempt in range(2):
+                    for tts_model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
+                        try:
+                            async with tts_http.post(
+                                INTERACTIONS_API_URL,
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "x-goog-api-key": api_key,
+                                    "Api-Revision": "2026-05-20",
+                                },
+                                json={
+                                    "model": tts_model,
+                                    "input": [
+                                        {
+                                            "type": "text",
+                                            "text": turn.text,
+                                            "annotations": [
+                                                {
+                                                    "type": "speech_metadata",
+                                                    "style": style_desc,
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                    "response_format": {"type": "audio"},
+                                    "generation_config": {
+                                        "speech_config": [{"language": lang, "voice": turn.voice}],
+                                    },
+                                    "store": False,
+                                },
+                                timeout=aiohttp.ClientTimeout(total=60),
+                            ) as resp:
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    for step in data.get("steps") or []:
+                                        for item in step.get("content") or []:
+                                            if not isinstance(item, dict):
+                                                continue
+                                            if (
+                                                item.get("type") == "audio"
+                                                or str(item.get("mime_type") or "").startswith("audio/")
+                                            ) and isinstance(item.get("data"), str):
+                                                raw = _strip_wav_header(base64.b64decode(item["data"]))
+                                                if raw:
+                                                    return raw
+                                else:
+                                    err_txt = await resp.text()
+                                    tts_errors.append(f"{tts_model} HTTP {resp.status}: {err_txt[:200]}")
+                        except Exception as err:
+                            tts_errors.append(f"{tts_model}: {err}")
+
+                    for tts_model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
+                        try:
+                            def _call_tts(m: str = tts_model) -> bytes | None:
+                                r = client.models.generate_content(
+                                    model=m,
+                                    contents=f"{prompt_hint}: {turn.text}",
+                                    config=types.GenerateContentConfig(
+                                        response_modalities=["AUDIO"],
+                                        speech_config=types.SpeechConfig(
+                                            voice_config=types.VoiceConfig(
+                                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=turn.voice)
+                                            )
+                                        ),
+                                    ),
+                                )
+                                for cand in r.candidates or []:
+                                    for part in (cand.content.parts if cand.content else []):
+                                        if part.inline_data and part.inline_data.data:
+                                            return _strip_wav_header(part.inline_data.data)
+                                return None
+
+                            pcm = await asyncio.to_thread(_call_tts)
+                            if pcm:
+                                return pcm
+                        except Exception as err:
+                            tts_errors.append(f"{tts_model} gc: {err}")
+                            LOGGER.warning("TTS turn %s failed (attempt %s, %s): %s", turn.index, attempt + 1, tts_model, err)
+                    await asyncio.sleep(0.8 * (attempt + 1))
+            return None
+
+        turn_pcms = await asyncio.gather(*(_synth_turn(t) for t in turns))
+
+    if not any(turn_pcms):
+        detail = tts_errors[-1] if tts_errors else "No audio returned by TTS API"
+        raise RuntimeError(f"Failed to synthesize speech turns: {detail}")
+
+    return list(turn_pcms)
+
+
 async def generate_station_broadcast_mp3(
     api_key: str,
     station: dict[str, Any],
@@ -453,184 +638,12 @@ RESEARCH:
 {research_text}
 """
 
-    async def _gen_script_async() -> str:
-        last_err: Exception | None = None
-        # 1. Try generate_content with active models (with Google Search grounding, then plain fallback)
-        for text_model in ("gemini-4-hydrogen", "gemini-3.8-flash"):
-            for use_search in (True, False):
-                try:
-                    def _call_sync(m: str = text_model, search: bool = use_search) -> str:
-                        cfg = (
-                            types.GenerateContentConfig(
-                                tools=[types.Tool(google_search=types.GoogleSearch())],
-                            )
-                            if search
-                            else None
-                        )
-                        resp = client.models.generate_content(
-                            model=m,
-                            contents=script_prompt,
-                            config=cfg,
-                        )
-                        return (resp.text or "").strip()
-
-                    txt = await asyncio.to_thread(_call_sync)
-                    if txt:
-                        return txt
-                except Exception as err:
-                    last_err = err
-                    LOGGER.warning("Script generation failed (%s, search=%s): %s", text_model, use_search, err)
-
-        # 2. Fallback to Interactions API (recommended for gemini-3.8-flash / gemini-4-hydrogen)
-        async with aiohttp.ClientSession() as http:
-            for text_model in ("gemini-3.8-flash", "gemini-4-hydrogen"):
-                try:
-                    async with http.post(
-                        INTERACTIONS_API_URL,
-                        headers={
-                            "Content-Type": "application/json",
-                            "x-goog-api-key": api_key,
-                            "Api-Revision": "2026-05-20",
-                        },
-                        json={
-                            "model": text_model,
-                            "input": [{"type": "text", "text": script_prompt}],
-                            "store": False,
-                        },
-                        timeout=aiohttp.ClientTimeout(total=90),
-                    ) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            for step in data.get("steps") or []:
-                                for item in step.get("content") or []:
-                                    if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
-                                        return item["text"].strip()
-                            for out_item in data.get("outputs") or []:
-                                if isinstance(out_item, dict) and isinstance(out_item.get("text"), str) and out_item["text"].strip():
-                                        return out_item["text"].strip()
-                        else:
-                            err_body = await resp.text()
-                            last_err = RuntimeError(f"Interactions API {resp.status}: {err_body[:300]}")
-                except Exception as err:
-                    last_err = err
-                    LOGGER.warning("Interactions script fallback failed (%s): %s", text_model, err)
-
-        if last_err:
-            raise last_err
-        return ""
-
-    script_text = await _gen_script_async()
+    script_text = await _generate_script_text(client, api_key, script_prompt)
     turns = parse_script_turns(script_text, station)
     if not turns:
         raise RuntimeError(f"Failed to parse radio script for station {station_name}")
 
-    # Synthesize each turn in parallel (max 4 workers)
-    sem = asyncio.Semaphore(4)
-    is_ro = lang.lower().startswith("ro")
-    tts_errors: list[str] = []
-
-    async with aiohttp.ClientSession() as tts_http:
-        async def _synth_turn(turn: ScriptTurn) -> bytes | None:
-            gender_word = "adult female" if turn.gender == "Female" else "adult male"
-            style_desc = (
-                f"{gender_word} phone caller ({turn.speaker}), natural conversational voice"
-                if turn.is_caller
-                else f"{gender_word} radio host ({turn.speaker}), warm clear studio broadcaster"
-            )
-            prompt_hint = (
-                f"Speak naturally in Romanian as an {gender_word} speaker ({turn.speaker})"
-                if is_ro
-                else f"Speak naturally as an {gender_word} speaker ({turn.speaker})"
-            )
-            async with sem:
-                for attempt in range(2):
-                    # 1. Interactions API with modern Gemini TTS models
-                    for tts_model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
-                        try:
-                            async with tts_http.post(
-                                INTERACTIONS_API_URL,
-                                headers={
-                                    "Content-Type": "application/json",
-                                    "x-goog-api-key": api_key,
-                                    "Api-Revision": "2026-05-20",
-                                },
-                                json={
-                                    "model": tts_model,
-                                    "input": [
-                                        {
-                                            "type": "text",
-                                            "text": turn.text,
-                                            "annotations": [
-                                                {
-                                                    "type": "speech_metadata",
-                                                    "style": style_desc,
-                                                }
-                                            ],
-                                        }
-                                    ],
-                                    "response_format": {"type": "audio"},
-                                    "generation_config": {
-                                        "speech_config": [{"language": lang, "voice": turn.voice}],
-                                    },
-                                    "store": False,
-                                },
-                                timeout=aiohttp.ClientTimeout(total=60),
-                            ) as resp:
-                                if resp.status == 200:
-                                    data = await resp.json()
-                                    for step in data.get("steps") or []:
-                                        for item in step.get("content") or []:
-                                            if not isinstance(item, dict):
-                                                continue
-                                            if (
-                                                item.get("type") == "audio"
-                                                or str(item.get("mime_type") or "").startswith("audio/")
-                                            ) and isinstance(item.get("data"), str):
-                                                raw = _strip_wav_header(base64.b64decode(item["data"]))
-                                                if raw:
-                                                    return raw
-                                else:
-                                    err_txt = await resp.text()
-                                    tts_errors.append(f"{tts_model} HTTP {resp.status}: {err_txt[:200]}")
-                        except Exception as err:
-                            tts_errors.append(f"{tts_model}: {err}")
-
-                    # 2. Fallback via generateContent on active TTS models
-                    for tts_model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
-                        try:
-                            def _call_tts(m: str = tts_model) -> bytes | None:
-                                r = client.models.generate_content(
-                                    model=m,
-                                    contents=f"{prompt_hint}: {turn.text}",
-                                    config=types.GenerateContentConfig(
-                                        response_modalities=["AUDIO"],
-                                        speech_config=types.SpeechConfig(
-                                            voice_config=types.VoiceConfig(
-                                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=turn.voice)
-                                            )
-                                        ),
-                                    ),
-                                )
-                                for cand in r.candidates or []:
-                                    for part in (cand.content.parts if cand.content else []):
-                                        if part.inline_data and part.inline_data.data:
-                                            return _strip_wav_header(part.inline_data.data)
-                                return None
-
-                            pcm = await asyncio.to_thread(_call_tts)
-                            if pcm:
-                                return pcm
-                        except Exception as err:
-                            tts_errors.append(f"{tts_model} gc: {err}")
-                            LOGGER.warning("TTS turn %s failed (attempt %s, %s): %s", turn.index, attempt + 1, tts_model, err)
-                    await asyncio.sleep(0.8 * (attempt + 1))
-            return None
-
-        turn_pcms = await asyncio.gather(*(_synth_turn(t) for t in turns))
-
-    if not any(turn_pcms):
-        detail = tts_errors[-1] if tts_errors else "No audio returned by TTS API"
-        raise RuntimeError(f"Failed to synthesize speech turns: {detail}")
+    turn_pcms = await _synthesize_turns_pcm(client, api_key, turns, lang)
 
     ambient_style = str(audio_mix.get("ambientStyle") or "ambient")
     ambient_vol = float(audio_mix.get("ambientVolume") if audio_mix.get("ambientVolume") is not None else 0.2)
@@ -646,7 +659,6 @@ RESEARCH:
     ambience_bed = _synthesize_ambience_pcm(24.0, caller_ambience)
     default_interlude = _synthesize_interlude_pcm(max(4.0, min(15.0, interlude_secs)), interlude_style)
 
-    # Decode optional real Music Assistant playlist tracks for interludes
     decoded_ma_interludes: list[bytes] = []
     if extra_interlude_files:
         for track_path in extra_interlude_files[:3]:
@@ -757,3 +769,221 @@ RESEARCH:
             raise RuntimeError("Failed to encode broadcast MP3 via ffmpeg")
 
     return output_mp3_path
+
+
+async def generate_live_segment_mp3(
+    api_key: str,
+    station: dict[str, Any],
+    research_text: str,
+    output_mp3_path: str,
+    segment_index: int = 1,
+    prev_track: str = "",
+    next_track: str = "",
+    recent_topics: list[str] | None = None,
+) -> tuple[str, str]:
+    """Generate a tight, on-the-fly AI radio break (news, weather, DJ banter, track trivia) between real MA tracks."""
+    client = genai.Client(api_key=api_key)
+
+    dj = station.get("dj") or {}
+    cohost = station.get("coHost") or {}
+    callers = station.get("callers") or {}
+    audio_mix = station.get("audioMix") or {}
+    inf = station.get("infiniteMode") or {}
+
+    station_name = str(station.get("name") or "AI Talk Radio")
+    station_type = str(station.get("stationType") or "Show")
+    lang = str(station.get("language") or "ro-RO")
+    tone = str(station.get("tone") or "Informativ și captivant")
+    humor = str(station.get("humorLevel") or "subtle")
+    jingle_intro = str(station.get("jingleIntro") or "")
+
+    dj_name = str(dj.get("name") or "Paul")
+    dj_style = str(dj.get("style") or "Prezentator radio cald și clar")
+    cohost_enabled = bool(cohost.get("enabled", False))
+    cohost_name = str(cohost.get("name") or "Ioana")
+    cohost_style = str(cohost.get("style") or "Co-prezentator")
+
+    segment_style = str(inf.get("segmentStyle") or "full_mix")
+    include_commentary = bool(inf.get("includeTrackCommentary", True))
+
+    caller_names = ", ".join(callers.get("names") or ["Mihai", "Elena", "Vasile"])
+    callers_enabled = (
+        segment_style == "full_mix"
+        and bool(callers.get("enabled", True))
+        and int(callers.get("count") or 0) > 0
+    )
+
+    if segment_style == "news_weather":
+        style_instructions = (
+            "- Format: Crisp live NEWS & WEATHER BULLETIN (~70-105 words, ~30-45 seconds).\n"
+            "- Deliver 2 fresh key headlines from RESEARCH + live temperature/weather/time (if available), then hand cleanly back to music.\n"
+            "- Studio presenter(s) ONLY — do NOT include phone callers."
+        )
+    elif segment_style == "dj_cohost_banter":
+        style_instructions = (
+            "- Format: Lively DJ (& Co-Host if enabled) RADIO BANTER (~75-115 words, ~35-50 seconds).\n"
+            "- Include natural banter/humor matching the station humor level, quick interesting song/artist commentary or trivia, and 1 brief headline/weather nod.\n"
+            "- Studio host(s) ONLY — do NOT include phone callers."
+        )
+    else:
+        caller_line = (
+            f"- Optionally include 1 short phone caller reaction (name from: {caller_names}, prefixed with [Male] or [Female])."
+            if callers_enabled
+            else "- Studio host(s) ONLY."
+        )
+        style_instructions = (
+            "- Format: Dynamic FULL MIX radio break (~85-130 words, ~40-55 seconds).\n"
+            "- Combine fresh news + live weather update + natural track commentary.\n"
+            f"{caller_line}"
+        )
+
+    cohost_rule = (
+        f"- Co-Host in studio: {cohost_name} ({cohost.get('gender', 'Female')}, {cohost_style})."
+        if cohost_enabled and segment_style != "news_weather"
+        else (
+            f"- Co-Host in studio (optional brief weather/headline handoff): {cohost_name}."
+            if cohost_enabled
+            else "- Single studio host."
+        )
+    )
+
+    track_context_lines: list[str] = []
+    if prev_track and include_commentary:
+        track_context_lines.append(f"- Track that just finished playing: {prev_track} (briefly back-announce or react to it naturally).")
+    elif prev_track:
+        track_context_lines.append(f"- Previous track just played: {prev_track}.")
+    if next_track and include_commentary:
+        track_context_lines.append(f"- Track coming up next: {next_track} (tease or introduce it with a crisp detail/trivia).")
+    elif next_track:
+        track_context_lines.append(f"- Next track queued: {next_track}.")
+    if segment_index == 1 and jingle_intro:
+        track_context_lines.append(f"- Since this is break #1, open briefly with station vibe/jingle: {jingle_intro}")
+    track_ctx = "\n".join(track_context_lines) if track_context_lines else "- Keep flow energetic and conversational between songs."
+
+    avoid_block = ""
+    if recent_topics:
+        joined_recent = "; ".join(recent_topics[-8:])
+        avoid_block = f"\nAlready covered earlier in this radio session (DO NOT repeat these news/topics): {joined_recent}\nPick DIFFERENT fresh angles, newer posts, or different tracks/trivia.\n"
+
+    script_prompt = f"""You are producing live radio break #{segment_index} inside an infinite Music Assistant playlist for "{station_name}" (Type: {station_type}, Language: {lang}).
+Tone: {tone}. Humor level: {humor}.
+Main DJ: {dj_name} ({dj.get('gender', 'Male')}, {dj_style}).
+{cohost_rule}
+{style_instructions}
+
+TRACK FLOW CONTEXT:
+{track_ctx}
+{avoid_block}
+Strict Formatting Rules:
+1. Write ONLY spoken dialogue lines in `{lang}` formatted strictly as `SpeakerName: dialogue` (NO `[NEWS_BREAK]`, NO bullets, NO stage directions).
+2. Keep every factual news/weather statement grounded in RESEARCH below.
+3. On the very last line ONLY, output `TOPIC_SUMMARY: <concise 6-12 word summary of main news/topic covered>` so the next break avoids repeating it.
+
+RESEARCH:
+{research_text}
+"""
+
+    raw_script = await _generate_script_text(client, api_key, script_prompt)
+
+    topic_summary = ""
+    filtered_lines: list[str] = []
+    for line in (raw_script or "").splitlines():
+        stripped = line.strip()
+        m = re.match(r"^TOPIC_SUMMARY\s*:\s*(.+)$", stripped, re.I)
+        if m:
+            topic_summary = m.group(1).strip()
+            continue
+        filtered_lines.append(line)
+    clean_script = "\n".join(filtered_lines)
+
+    turns = parse_script_turns(clean_script, station)
+    if not turns:
+        raise RuntimeError(f"Failed to parse live break #{segment_index} for {station_name}")
+
+    if not topic_summary:
+        topic_summary = turns[0].text[:110].strip()
+
+    turn_pcms = await _synthesize_turns_pcm(client, api_key, turns, lang)
+
+    default_bed = "news" if segment_style == "news_weather" else "ambient"
+    ambient_style = str(audio_mix.get("ambientStyle") or default_bed)
+    ambient_vol = float(audio_mix.get("ambientVolume") if audio_mix.get("ambientVolume") is not None else 0.22)
+    caller_filter = bool(audio_mix.get("callerPhoneFilter", True))
+    caller_ambience = str(audio_mix.get("callerAmbience") or "street")
+    caller_amb_vol = float(
+        audio_mix.get("callerAmbienceVolume") if audio_mix.get("callerAmbienceVolume") is not None else 0.42
+    )
+
+    ambient_bed = _synthesize_ambient_bed(28.0, ambient_style) if ambient_style != "none" else b""
+    ambience_bed = _synthesize_ambience_pcm(20.0, caller_ambience)
+
+    chunks: list[bytes] = []
+    host_offset = 0
+    pause_samples = int(SAMPLE_RATE * 0.25)
+
+    if ambient_bed:
+        lead_samples = int(SAMPLE_RATE * 0.65)
+        lead_slice = _slice_loop_pcm(ambient_bed, lead_samples, 0)
+        chunks.append(_mix_pcm(b"\x00" * (lead_samples * 2), lead_slice, max(0.12, ambient_vol + 0.05)))
+        host_offset += lead_samples
+
+    for i, turn in enumerate(turns):
+        raw_pcm = turn_pcms[i]
+        if not raw_pcm:
+            continue
+        turn_samples = len(raw_pcm) // 2
+        if turn.is_caller:
+            amb_slice = _slice_loop_pcm(ambience_bed, turn_samples, (segment_index * 53000) + i * 97000)
+            mixed = _mix_pcm(raw_pcm, amb_slice, caller_amb_vol)
+            processed = await _apply_phone_filter_ffmpeg(mixed) if caller_filter else mixed
+            chunks.append(processed)
+            if i < len(turns) - 1:
+                chunks.append(b"\x00" * (pause_samples * 2))
+        else:
+            if ambient_bed:
+                amb_slice = _slice_loop_pcm(ambient_bed, turn_samples, host_offset)
+                chunks.append(_mix_pcm(raw_pcm, amb_slice, ambient_vol))
+                host_offset += turn_samples
+                if i < len(turns) - 1:
+                    p_slice = _slice_loop_pcm(ambient_bed, pause_samples, host_offset)
+                    chunks.append(_mix_pcm(b"\x00" * (pause_samples * 2), p_slice, ambient_vol * 0.85))
+                    host_offset += pause_samples
+            else:
+                chunks.append(raw_pcm)
+                if i < len(turns) - 1:
+                    chunks.append(b"\x00" * (pause_samples * 2))
+
+    if ambient_bed:
+        tail_samples = int(SAMPLE_RATE * 0.75)
+        tail_slice = _slice_loop_pcm(ambient_bed, tail_samples, host_offset)
+        chunks.append(_mix_pcm(b"\x00" * (tail_samples * 2), tail_slice, max(0.1, ambient_vol)))
+
+    master_pcm = b"".join(chunks)
+    if not master_pcm:
+        raise RuntimeError("No audio produced for live segment.")
+
+    duration_sec = len(master_pcm) / 2.0 / SAMPLE_RATE
+    fade_out_start = max(0.0, duration_sec - 0.38)
+    afade_filter = f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_start:.2f}:d=0.35"
+
+    os.makedirs(os.path.dirname(output_mp3_path), exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ma_airadio_seg_") as tmpdir:
+        wav_path = os.path.join(tmpdir, "segment.wav")
+        with open(wav_path, "wb") as wf:
+            wf.write(_build_wav_bytes(master_pcm, SAMPLE_RATE))
+        ok = await _run_ffmpeg([
+            "-i",
+            wav_path,
+            "-af",
+            afade_filter,
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            output_mp3_path,
+        ])
+        if not ok or not os.path.exists(output_mp3_path):
+            raise RuntimeError("Failed to encode live segment MP3 via ffmpeg")
+
+    return output_mp3_path, topic_summary
+

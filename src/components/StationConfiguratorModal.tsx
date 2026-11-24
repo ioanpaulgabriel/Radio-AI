@@ -1,9 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import {
   X, Plus, Copy, Trash2, Radio, Globe, Mic, Sliders, Download, Sparkles,
-  Check, RotateCcw, Rss, Share2, Users, Music, CloudSun, Loader2, Terminal
+  Check, RotateCcw, Rss, Share2, Users, Music, CloudSun, Loader2, Terminal, ListMusic, Disc3
 } from 'lucide-react';
-import type { RadioStationConfig, StationSource, StationSourceType, StationType } from '../types';
+import type {
+  InfiniteModeConfig,
+  InfiniteSegmentStyle,
+  MusicSourceMode,
+  RadioStationConfig,
+  StationSource,
+  StationSourceType,
+  StationType,
+} from '../types';
 import { DEFAULT_STATION_PRESETS } from '../data';
 
 interface StationConfiguratorModalProps {
@@ -61,6 +69,23 @@ const SOURCE_TYPE_META: Record<StationSourceType, { label: string; placeholder: 
   },
 };
 
+const DEFAULT_INFINITE_MODE: InfiniteModeConfig = {
+  enabled: true,
+  musicSourceMode: 'all',
+  playlistName: '',
+  seedQuery: '',
+  songsBetweenBreaks: 2,
+  segmentStyle: 'full_mix',
+  includeTrackCommentary: true,
+};
+
+function getInfiniteMode(station: RadioStationConfig): InfiniteModeConfig {
+  return {
+    ...DEFAULT_INFINITE_MODE,
+    ...(station.infiniteMode || {}),
+  };
+}
+
 function createBlankStation(): RadioStationConfig {
   const uid = `post-${Date.now().toString(36)}`;
   return {
@@ -106,6 +131,7 @@ function createBlankStation(): RadioStationConfig {
       callerAmbience: 'street',
       callerAmbienceVolume: 0.35,
     },
+    infiniteMode: { ...DEFAULT_INFINITE_MODE },
   };
 }
 
@@ -120,7 +146,7 @@ export const StationConfiguratorModal: React.FC<StationConfiguratorModalProps> =
 }) => {
   const [draftStations, setDraftStations] = useState<RadioStationConfig[]>(stations);
   const [selectedId, setSelectedId] = useState<string>(activeStationId || stations[0]?.id || '');
-  const [activeTab, setActiveTab] = useState<'general' | 'sources' | 'voices' | 'mix'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'infinite' | 'sources' | 'voices' | 'mix'>('general');
   const [newSourceType, setNewSourceType] = useState<StationSourceType>('website');
   const [newSourceLabel, setNewSourceLabel] = useState('');
   const [newSourceValue, setNewSourceValue] = useState('');
@@ -409,6 +435,7 @@ export const StationConfiguratorModal: React.FC<StationConfiguratorModalProps> =
               <div className="flex items-center gap-1 px-5 pt-3 border-b border-white/10 overflow-x-auto shrink-0">
                 {[
                   { id: 'general', label: 'Post & Format', icon: Radio },
+                  { id: 'infinite', label: 'Playlist Infinit & AI DJ', icon: ListMusic },
                   { id: 'sources', label: `Surse & Facebook (${selectedStation.sources.length})`, icon: Globe },
                   { id: 'voices', label: 'Voci DJ & Invitați', icon: Mic },
                   { id: 'mix', label: 'Mixaj Audio & Plugin MA', icon: Sliders },
@@ -603,6 +630,265 @@ export const StationConfiguratorModal: React.FC<StationConfiguratorModalProps> =
                     </label>
                   </div>
                 )}
+
+                {activeTab === 'infinite' && (() => {
+                  const inf = getInfiniteMode(selectedStation);
+                  const updateInf = (patch: Partial<InfiniteModeConfig>) => {
+                    updateSelected((c) => ({
+                      ...c,
+                      infiniteMode: {
+                        ...getInfiniteMode(c),
+                        ...patch,
+                      },
+                    }));
+                  };
+                  const sourceModes: Array<{ value: MusicSourceMode; label: string; desc: string }> = [
+                    { value: 'all', label: 'Mix din toate', desc: 'Combină playlist MA + librărie + piese similare' },
+                    { value: 'playlist', label: 'Playlist specific', desc: 'Redă piese reale dintr-un playlist ales din MA' },
+                    { value: 'library_shuffle', label: 'Shuffle Librărie', desc: 'Aleatoriu din toată biblioteca ta Music Assistant' },
+                    { value: 'similar_radio', label: 'Radio Mode', desc: 'Piese similare pornite de la un artist, piesă sau gen' },
+                  ];
+                  const segmentStyles: Array<{ value: InfiniteSegmentStyle; label: string; desc: string }> = [
+                    { value: 'full_mix', label: 'Mix complet', desc: 'Știri live + meteo + comentarii piese + ascultători' },
+                    { value: 'news_weather', label: 'Știri & Meteo', desc: 'Buletin scurt și clar pe fundal muzical (fără apelanți)' },
+                    { value: 'dj_cohost_banter', label: 'DJ + Co-Host', desc: 'Dialog amuzant, trivia despre melodii și titlurile zilei' },
+                  ];
+
+                  return (
+                    <div className="space-y-4">
+                      {/* Infinite Mode Activation */}
+                      <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
+                            <Disc3 className="w-4 h-4 text-io-green" /> Mod Playlist Infinit (piese reale MA + intervenții AI din mers)
+                          </h3>
+                          <p className="text-[11px] text-white/60 leading-relaxed">
+                            În Music Assistant, postul apare în <strong>Playlists</strong> și <strong>Browse</strong>: redă melodii reale din biblioteca ta și generează din mers știri/DJ între piese cât timp radioul rulează.
+                          </p>
+                        </div>
+                        <label className="flex items-center gap-2.5 text-xs font-semibold text-white cursor-pointer shrink-0 px-3.5 py-2 rounded-xl bg-black/50 border border-white/15">
+                          <input
+                            type="checkbox"
+                            checked={inf.enabled}
+                            onChange={(e) => updateInf({ enabled: e.target.checked })}
+                            className="accent-emerald-400"
+                          />
+                          <span>{inf.enabled ? 'Activ (Playlist Infinit)' : 'Dezactivat (Doar Talk Radio)'}</span>
+                        </label>
+                      </div>
+
+                      {/* Music Source Selection */}
+                      <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <h3 className="text-xs font-bold uppercase tracking-wider text-white/80 flex items-center gap-2">
+                            <Music className="w-3.5 h-3.5 text-io-blue" /> Sursa Melodiilor Reale în Coada Infinită
+                          </h3>
+                          <span className="text-[11px] text-white/50 font-mono">
+                            {sourceModes.find((m) => m.value === inf.musicSourceMode)?.desc}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-1.5 p-1 rounded-xl bg-black/40 border border-white/10">
+                          {sourceModes.map((mode) => {
+                            const isSelectedMode = inf.musicSourceMode === mode.value;
+                            return (
+                              <button
+                                key={mode.value}
+                                type="button"
+                                onClick={() => updateInf({ musicSourceMode: mode.value })}
+                                className={`px-3 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer text-center ${
+                                  isSelectedMode
+                                    ? 'bg-io-blue text-white'
+                                    : 'text-white/65 hover:text-white hover:bg-white/[0.04]'
+                                }`}
+                              >
+                                {mode.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-white/60">
+                              Playlist Music Assistant {inf.musicSourceMode === 'playlist' ? '(obligatoriu)' : '(opțional pentru mix)'}
+                            </span>
+                            <input
+                              type="text"
+                              placeholder="ex: Muzica Usoara Veche, Favorit, Top 80s"
+                              value={inf.playlistName}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                updateSelected((c) => ({
+                                  ...c,
+                                  audioMix: {
+                                    ...c.audioMix,
+                                    interludeMaPlaylist: val || c.audioMix.interludeMaPlaylist,
+                                  },
+                                  infiniteMode: {
+                                    ...getInfiniteMode(c),
+                                    playlistName: val,
+                                  },
+                                }));
+                              }}
+                              className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-io-blue"
+                            />
+                          </label>
+
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-white/60">
+                              Seed Artist / Piesă / Gen {inf.musicSourceMode === 'similar_radio' ? '(Radio Mode)' : '(opțional)'}
+                            </span>
+                            <input
+                              type="text"
+                              placeholder="ex: Delia, Dire Straits, Synthwave, Rock Clasic"
+                              value={inf.seedQuery}
+                              onChange={(e) => updateInf({ seedQuery: e.target.value })}
+                              className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-io-blue"
+                            />
+                          </label>
+                        </div>
+                      </div>
+
+                      {/* Break Frequency & Segment Style */}
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 className="text-xs font-bold uppercase tracking-wider text-white/80">
+                              Frecvență Intervenții AI
+                            </h3>
+                            <span className="text-xs font-mono tabular-nums text-io-green font-bold">
+                              La fiecare {inf.songsBetweenBreaks} {inf.songsBetweenBreaks === 1 ? 'melodie' : 'melodii'}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1 p-1 rounded-xl bg-black/40 border border-white/10 flex-1">
+                              {[1, 2, 3, 4, 5].map((n) => (
+                                <button
+                                  key={n}
+                                  type="button"
+                                  onClick={() => updateInf({ songsBetweenBreaks: n })}
+                                  className={`flex-1 py-1.5 rounded-lg text-xs font-mono tabular-nums font-bold transition-colors cursor-pointer ${
+                                    inf.songsBetweenBreaks === n
+                                      ? 'bg-io-green text-black'
+                                      : 'text-white/70 hover:text-white'
+                                  }`}
+                                >
+                                  {n}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              type="number"
+                              min={1}
+                              max={10}
+                              value={inf.songsBetweenBreaks}
+                              onChange={(e) =>
+                                updateInf({
+                                  songsBetweenBreaks: Math.max(1, Math.min(10, Number(e.target.value) || 2)),
+                                })
+                              }
+                              aria-label="Număr melodii între intervenții"
+                              className="w-16 bg-white/5 border border-white/10 rounded-xl px-2.5 py-2 text-xs font-mono tabular-nums text-white text-center focus:outline-none focus:border-io-blue"
+                            />
+                          </div>
+
+                          <label className="flex items-center gap-2 text-xs text-white/80 cursor-pointer pt-1">
+                            <input
+                              type="checkbox"
+                              checked={inf.includeTrackCommentary}
+                              onChange={(e) => updateInf({ includeTrackCommentary: e.target.checked })}
+                            />
+                            <span>Menționează melodia anterioară și următoare + trivia despre artist</span>
+                          </label>
+                        </div>
+
+                        <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
+                          <h3 className="text-xs font-bold uppercase tracking-wider text-white/80">
+                            Tip Segmente Generate din Mers
+                          </h3>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-1 rounded-xl bg-black/40 border border-white/10">
+                            {segmentStyles.map((st) => {
+                              const isSel = inf.segmentStyle === st.value;
+                              return (
+                                <button
+                                  key={st.value}
+                                  type="button"
+                                  onClick={() => updateInf({ segmentStyle: st.value })}
+                                  className={`px-2.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer text-center ${
+                                    isSel
+                                      ? 'bg-io-blue text-white'
+                                      : 'text-white/65 hover:text-white hover:bg-white/[0.04]'
+                                  }`}
+                                >
+                                  {st.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <p className="text-[11px] text-white/55">
+                            {segmentStyles.find((s) => s.value === inf.segmentStyle)?.desc}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Quick News Background Music Synced With AudioMix */}
+                      <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <h3 className="text-xs font-bold uppercase tracking-wider text-white/80 flex items-center gap-2">
+                            <Sliders className="w-3.5 h-3.5 text-io-yellow" /> Fundal Muzical la Știri & Intervenții AI
+                          </h3>
+                          <span className="text-[11px] text-white/45">
+                            Pentru surse web/Facebook/RSS accesează tab-ul <strong>Surse &amp; Facebook</strong>; toate opțiunile se pot modifica și în Music Assistant Settings.
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-white/55">Stil fundal știri / DJ</span>
+                            <select
+                              value={selectedStation.audioMix.ambientStyle}
+                              onChange={(e) =>
+                                updateSelected((c) => ({
+                                  ...c,
+                                  audioMix: { ...c.audioMix, ambientStyle: e.target.value as any },
+                                }))
+                              }
+                              className="w-full bg-zinc-900 border border-white/10 rounded-xl px-3 py-2 text-xs text-white"
+                            >
+                              <option value="news">Buletin Știri (puls moderat)</option>
+                              <option value="ambient">Ambient cald de studio</option>
+                              <option value="lofi">Lo-Fi Chillhop</option>
+                              <option value="party">Party / Club Beat (122 BPM)</option>
+                              <option value="comedy">Matinal Vesel (Funk / Jazz)</option>
+                              <option value="none">Fără fundal muzical</option>
+                            </select>
+                          </label>
+                          <label className="space-y-1 block">
+                            <div className="flex justify-between text-[11px] text-white/55">
+                              <span>Volum fundal în timpul vorbirii</span>
+                              <span className="font-mono tabular-nums">{Math.round(selectedStation.audioMix.ambientVolume * 100)}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={0.5}
+                              step={0.02}
+                              value={selectedStation.audioMix.ambientVolume}
+                              onChange={(e) =>
+                                updateSelected((c) => ({
+                                  ...c,
+                                  audioMix: { ...c.audioMix, ambientVolume: Number(e.target.value) },
+                                }))
+                              }
+                              className="w-full"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {activeTab === 'sources' && (
                   <div className="space-y-4">

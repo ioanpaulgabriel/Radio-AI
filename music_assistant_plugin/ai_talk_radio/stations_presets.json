@@ -60,7 +60,16 @@
       "callerAmbience": "street",
       "callerAmbienceVolume": 0.44
     },
-    "jingleIntro": "Ascultați Știrile comunității Miroslava — informații locale, voci din comună și muzică ușoară românească."
+    "jingleIntro": "Ascultați Știrile comunității Miroslava — informații locale, voci din comună și muzică ușoară românească.",
+    "infiniteMode": {
+      "enabled": true,
+      "musicSourceMode": "all",
+      "playlistName": "",
+      "seedQuery": "",
+      "songsBetweenBreaks": 2,
+      "segmentStyle": "full_mix",
+      "includeTrackCommentary": true
+    }
   },
   {
     "id": "matinal-umoristic",
@@ -111,7 +120,16 @@
       "callerAmbience": "cafe",
       "callerAmbienceVolume": 0.36
     },
-    "jingleIntro": "Bună dimineața la Radio Zâmbet! Râdem împreună de știrile zilei."
+    "jingleIntro": "Bună dimineața la Radio Zâmbet! Râdem împreună de știrile zilei.",
+    "infiniteMode": {
+      "enabled": true,
+      "musicSourceMode": "all",
+      "playlistName": "",
+      "seedQuery": "",
+      "songsBetweenBreaks": 2,
+      "segmentStyle": "dj_cohost_banter",
+      "includeTrackCommentary": true
+    }
   },
   {
     "id": "party-nonstop",
@@ -162,7 +180,16 @@
       "callerAmbience": "street",
       "callerAmbienceVolume": 0.4
     },
-    "jingleIntro": "Dă volumul la maximum! Începe Club Energy Party Radio!"
+    "jingleIntro": "Dă volumul la maximum! Începe Club Energy Party Radio!",
+    "infiniteMode": {
+      "enabled": true,
+      "musicSourceMode": "playlist",
+      "playlistName": "Party Mix",
+      "seedQuery": "",
+      "songsBetweenBreaks": 3,
+      "segmentStyle": "dj_cohost_banter",
+      "includeTrackCommentary": true
+    }
   },
   {
     "id": "music-curator-retro",
@@ -213,7 +240,16 @@
       "callerAmbience": "street",
       "callerAmbienceVolume": 0.35
     },
-    "jingleIntro": "Bine ați venit la Retro Nostalgia, locul unde fiecare melodie are o poveste."
+    "jingleIntro": "Bine ați venit la Retro Nostalgia, locul unde fiecare melodie are o poveste.",
+    "infiniteMode": {
+      "enabled": true,
+      "musicSourceMode": "all",
+      "playlistName": "",
+      "seedQuery": "",
+      "songsBetweenBreaks": 2,
+      "segmentStyle": "full_mix",
+      "includeTrackCommentary": true
+    }
   },
   {
     "id": "talk-show-debatere",
@@ -264,6 +300,15 @@
       "callerAmbience": "street",
       "callerAmbienceVolume": 0.42
     },
-    "jingleIntro": "Sunteți în direct la Forum Live. Telefonul ascultătorilor este deschis!"
+    "jingleIntro": "Sunteți în direct la Forum Live. Telefonul ascultătorilor este deschis!",
+    "infiniteMode": {
+      "enabled": true,
+      "musicSourceMode": "all",
+      "playlistName": "",
+      "seedQuery": "",
+      "songsBetweenBreaks": 2,
+      "segmentStyle": "news_weather",
+      "includeTrackCommentary": true
+    }
   }
 ]

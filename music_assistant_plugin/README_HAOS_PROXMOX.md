@@ -27,12 +27,17 @@ Acest ghid este dedicat instalării în **Music Assistant 2.x Add-on** pe **Home
    ```
    *(Dacă folosești alt branch decât `main`, adaugă numele branch-ului la final: `| sh -s -- USER/REPO master`)*
 
-### Pasul 3 — Activează provider-ul în Music Assistant
+### Pasul 3 — Configurează și pornește Playlisturile Infinite în Music Assistant
 1. Așteaptă ~15 secunde să repornească add-on-ul Music Assistant.
-2. În Home Assistant → **Music Assistant** → **Settings → Providers → Add Music Provider**.
-3. Caută și selectează **AI Talk Radio Studio**.
-4. Introdu cheia ta **Gemini API Key** (`AIza...` din [aistudio.google.com](https://aistudio.google.com/)) și apasă **Save**.
-5. Toate posturile tale vor apărea automat în **Radio** și **Browse → AI Talk Radio Studio**.
+2. În Home Assistant → **Music Assistant** → **Settings → Music Sources / Providers → Add Music Provider → AI Talk Radio Studio**.
+3. Introdu cheia ta **Gemini API Key** (`AIza...` din [aistudio.google.com](https://aistudio.google.com/)).
+4. Opțional, chiar înainte de a porni radioul, poți configura în setările providerului:
+   - **Sursa melodiilor reale** (*Playlist specific*, *Shuffle librărie*, *Radio Mode piese similare* sau *Mix din toate*);
+   - **Frecvența intervențiilor AI** (după fiecare `1, 2, 3...` melodii);
+   - **Tipul segmentelor generate din mers** (*Mix complet*, *Știri & Meteo* sau *DJ + Co-Host*);
+   - **Fundalul muzical la știri**, sursele web/Facebook extra și orașul pentru meteo live;
+   - Apoi apasă **Save**.
+5. În Music Assistant, deschide **Playlists** sau **Browse → AI Talk Radio Studio → Playlisturi Infinite** și apasă **Play**: coada se va umple automat cu melodii reale și știri/intervenții AI generate din mers la infinit!
 
 ---
 

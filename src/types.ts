@@ -60,6 +60,19 @@ export interface StationSource {
   value: string;
 }
 
+export type MusicSourceMode = 'all' | 'playlist' | 'library_shuffle' | 'similar_radio';
+export type InfiniteSegmentStyle = 'full_mix' | 'news_weather' | 'dj_cohost_banter';
+
+export interface InfiniteModeConfig {
+  enabled: boolean;
+  musicSourceMode: MusicSourceMode;
+  playlistName: string;
+  seedQuery: string;
+  songsBetweenBreaks: number;
+  segmentStyle: InfiniteSegmentStyle;
+  includeTrackCommentary: boolean;
+}
+
 export interface RadioStationConfig {
   id: string;
   name: string;
@@ -103,5 +116,6 @@ export interface RadioStationConfig {
     callerAmbience: 'street' | 'cafe' | 'none';
     callerAmbienceVolume: number;
   };
+  infiniteMode?: InfiniteModeConfig;
 }
 
