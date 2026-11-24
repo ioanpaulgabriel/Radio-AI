@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   X, Plus, Copy, Trash2, Radio, Globe, Mic, Sliders, Download, Sparkles,
-  Check, RotateCcw, Rss, Share2, Users, Music, CloudSun, Loader2
+  Check, RotateCcw, Rss, Share2, Users, Music, CloudSun, Loader2, Terminal
 } from 'lucide-react';
 import type { RadioStationConfig, StationSource, StationSourceType, StationType } from '../types';
 import { DEFAULT_STATION_PRESETS } from '../data';
@@ -128,6 +128,10 @@ export const StationConfiguratorModal: React.FC<StationConfiguratorModalProps> =
   const [isSaving, setIsSaving] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [installTarget, setInstallTarget] = useState<'haos_github' | 'haos_local' | 'docker'>('haos_github');
+  const [githubRepoInput, setGithubRepoInput] = useState('username/ai-talk-radio-ma');
+  const [githubBranchInput, setGithubBranchInput] = useState('main');
+  const [copiedCommand, setCopiedCommand] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -254,6 +258,27 @@ export const StationConfiguratorModal: React.FC<StationConfiguratorModalProps> =
       setIsExporting(false);
     }
   };
+
+  const handleCopyCommand = async (key: string, command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopiedCommand(key);
+      setTimeout(() => setCopiedCommand((prev) => (prev === key ? null : prev)), 2000);
+    } catch {
+      setStatusMessage('Nu am putut copia automat; selectează comanda manual.');
+    }
+  };
+
+  const sanitizedRepo =
+    githubRepoInput
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/^\/+|\/+$/g, '') || 'username/ai-talk-radio-ma';
+  const sanitizedBranch = githubBranchInput.trim() || 'main';
+  const githubCurlCommand = `curl -fsSL https://raw.githubusercontent.com/${sanitizedRepo}/${sanitizedBranch}/install_haos_proxmox.sh | sh -s -- ${sanitizedRepo}${sanitizedBranch !== 'main' ? ` ${sanitizedBranch}` : ''}`;
+  const haosLocalCommand = `sh /mnt/data/supervisor/homeassistant/custom_ma_providers/install_haos_proxmox.sh`;
+  const dockerVolumeSnippet = `volumes:\n  - ./ai_talk_radio:/app/venv/lib/python3.12/site-packages/music_assistant/providers/ai_talk_radio`;
 
   return (
     <div
@@ -1087,25 +1112,161 @@ export const StationConfiguratorModal: React.FC<StationConfiguratorModalProps> =
                     </div>
 
                     {/* Music Assistant Import Guide Box */}
-                    <div className="p-4 rounded-2xl bg-io-green/10 border border-io-green/25 space-y-2">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="p-4 rounded-2xl bg-io-green/10 border border-io-green/25 space-y-3">
+                      <div className="flex items-center justify-between gap-3 flex-wrap">
                         <div className="text-xs font-bold text-io-green flex items-center gap-2">
-                          <Share2 className="w-4 h-4" /> Instalare Rapidă în Music Assistant (Home Assistant / Docker)
+                          <Share2 className="w-4 h-4 shrink-0" />
+                          <span>Instalare în Music Assistant 2.x (HAOS pe Proxmox VM / Docker)</span>
                         </div>
                         <button
                           type="button"
                           onClick={handleExportPluginZip}
                           disabled={isExporting}
-                          className="px-3 py-1.5 rounded-lg bg-io-green text-black font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                          className="px-3.5 py-1.5 rounded-lg bg-io-green hover:bg-io-green/90 text-black font-bold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                         >
-                          <Download className="w-3.5 h-3.5" /> Descarcă .ZIP cu toate posturile
+                          {isExporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                          <span>Descarcă .ZIP (Plugin + Script HAOS)</span>
                         </button>
                       </div>
-                      <ol className="text-[11px] text-white/80 space-y-1 list-decimal list-inside">
-                        <li>Dezarhivează <code>ai_talk_radio_ma_plugin.zip</code> și copiază folderul <code>ai_talk_radio/</code> în <code>music_assistant/providers/ai_talk_radio/</code> (sau în folderul mapat de custom providers din Docker/HAOS).</li>
-                        <li>Repornește Music Assistant și adaugă provider-ul <strong>AI Talk Radio Studio</strong> din <em>Settings → Music Providers</em>, introducând cheia ta <strong>Gemini API Key</strong>.</li>
-                        <li>Toate posturile salvate aici apar automat în secțiunea <strong>Radio</strong> și <strong>Browse</strong> din Music Assistant, cu muzică reală din playlist-urile tale MA (dacă ai completat numele playlist-ului).</li>
-                      </ol>
+
+                      {/* Segmented Environment Selector */}
+                      <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-black/40 border border-white/10 w-fit">
+                        <button
+                          type="button"
+                          onClick={() => setInstallTarget('haos_github')}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            installTarget === 'haos_github'
+                              ? 'bg-io-green text-black'
+                              : 'text-white/70 hover:text-white'
+                          }`}
+                        >
+                          HAOS + GitHub (1 comandă)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInstallTarget('haos_local')}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            installTarget === 'haos_local'
+                              ? 'bg-io-green text-black'
+                              : 'text-white/70 hover:text-white'
+                          }`}
+                        >
+                          HAOS Local (/config)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInstallTarget('docker')}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            installTarget === 'docker'
+                              ? 'bg-io-green text-black'
+                              : 'text-white/70 hover:text-white'
+                          }`}
+                        >
+                          Docker Compose
+                        </button>
+                      </div>
+
+                      {installTarget === 'haos_github' && (
+                        <div className="space-y-3">
+                          <ol className="text-[11px] text-white/85 space-y-1.5 list-decimal list-inside leading-relaxed">
+                            <li>Descarcă <code>ai_talk_radio_ma_plugin.zip</code> și dezarhivează-l.</li>
+                            <li>Creează un repository <strong>public</strong> pe GitHub și urcă tot conținutul dezarhivat în rădăcină (<code>ai_talk_radio/</code>, <code>install_haos_proxmox.sh</code>, <code>README_HAOS_PROXMOX.md</code>).</li>
+                            <li>În <strong>Proxmox → VM Home Assistant → Console</strong>, la promptul <code>ha &gt;</code> scrie <code>login</code> și apasă Enter.</li>
+                            <li>Completează mai jos numele repository-ului tău și rulează comanda generată:</li>
+                          </ol>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <label className="sm:col-span-2 space-y-1 block">
+                              <span className="text-[10px] text-white/60">Repository GitHub (user/repo)</span>
+                              <input
+                                type="text"
+                                value={githubRepoInput}
+                                onChange={(e) => setGithubRepoInput(e.target.value)}
+                                placeholder="username/ai-talk-radio-ma"
+                                className="w-full bg-black/50 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white"
+                              />
+                            </label>
+                            <label className="space-y-1 block">
+                              <span className="text-[10px] text-white/60">Branch</span>
+                              <input
+                                type="text"
+                                value={githubBranchInput}
+                                onChange={(e) => setGithubBranchInput(e.target.value)}
+                                placeholder="main"
+                                className="w-full bg-black/50 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="bg-black/60 border border-white/10 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                            <div className="flex items-start gap-2 min-w-0">
+                              <Terminal className="w-3.5 h-3.5 text-io-green shrink-0 mt-0.5" />
+                              <code className="text-[11px] font-mono text-zinc-200 break-all select-all">
+                                {githubCurlCommand}
+                              </code>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCommand('gh', githubCurlCommand)}
+                              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                            >
+                              {copiedCommand === 'gh' ? <Check className="w-3 h-3 text-io-green" /> : <Copy className="w-3 h-3" />}
+                              <span>{copiedCommand === 'gh' ? 'Copiat' : 'Copiază'}</span>
+                            </button>
+                          </div>
+
+                          <p className="text-[11px] text-white/75 leading-relaxed">
+                            După ce containerul repornește (~15s), deschide <strong>Music Assistant → Settings → Providers → Add Music Provider → AI Talk Radio Studio</strong> și introdu cheia ta <strong>Gemini API Key</strong>.
+                          </p>
+                        </div>
+                      )}
+
+                      {installTarget === 'haos_local' && (
+                        <div className="space-y-2.5">
+                          <ol className="text-[11px] text-white/85 space-y-1.5 list-decimal list-inside leading-relaxed">
+                            <li>Dezarhivează <code>ai_talk_radio_ma_plugin.zip</code> și copiază folderul <code>ai_talk_radio/</code> plus <code>install_haos_proxmox.sh</code> în <code>/config/custom_ma_providers/</code> (via Samba sau File Editor).</li>
+                            <li>În <strong>Proxmox → VM Home Assistant → Console</strong>, la promptul <code>ha &gt;</code> tastează <code>login</code> + Enter, apoi rulează:</li>
+                          </ol>
+                          <div className="bg-black/60 border border-white/10 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                            <code className="text-[11px] font-mono text-zinc-200 break-all select-all">
+                              {haosLocalCommand}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCommand('local', haosLocalCommand)}
+                              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                            >
+                              {copiedCommand === 'local' ? <Check className="w-3 h-3 text-io-green" /> : <Copy className="w-3 h-3" />}
+                              <span>{copiedCommand === 'local' ? 'Copiat' : 'Copiază'}</span>
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-white/75 leading-relaxed">
+                            Apoi adaugă <strong>AI Talk Radio Studio</strong> în <strong>Music Assistant → Settings → Providers</strong> și introdu <strong>Gemini API Key</strong>.
+                          </p>
+                        </div>
+                      )}
+
+                      {installTarget === 'docker' && (
+                        <div className="space-y-2.5">
+                          <ol className="text-[11px] text-white/85 space-y-1.5 list-decimal list-inside leading-relaxed">
+                            <li>Dezarhivează <code>ai_talk_radio_ma_plugin.zip</code> și montează folderul <code>ai_talk_radio/</code> în containerul Music Assistant:</li>
+                          </ol>
+                          <div className="bg-black/60 border border-white/10 rounded-xl p-2.5 flex items-start justify-between gap-2">
+                            <pre className="text-[11px] font-mono text-zinc-200 whitespace-pre-wrap break-all select-all">{dockerVolumeSnippet}</pre>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCommand('docker', dockerVolumeSnippet)}
+                              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                            >
+                              {copiedCommand === 'docker' ? <Check className="w-3 h-3 text-io-green" /> : <Copy className="w-3 h-3" />}
+                              <span>{copiedCommand === 'docker' ? 'Copiat' : 'Copiază'}</span>
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-white/75 leading-relaxed">
+                            Repornește containerul și activează <strong>AI Talk Radio Studio</strong> din <em>Settings → Providers</em> cu cheia ta <strong>Gemini API Key</strong>.
+                          </p>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

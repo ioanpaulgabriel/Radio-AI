@@ -1522,7 +1522,8 @@ async function startServer() {
 
   app.post("/api/ma-plugin/export", async (req, res) => {
     try {
-      const pluginDir = path.join(process.cwd(), "music_assistant_plugin", "ai_talk_radio");
+      const maRootDir = path.join(process.cwd(), "music_assistant_plugin");
+      const pluginDir = path.join(maRootDir, "ai_talk_radio");
       if (!fs.existsSync(pluginDir)) {
         return res.status(404).json({ error: "Music Assistant plugin directory not found on server." });
       }
@@ -1554,8 +1555,21 @@ async function startServer() {
         zip.file("ai_talk_radio/stations_presets.json", JSON.stringify(stations, null, 2));
       }
 
+      const haosScriptPath = path.join(maRootDir, "install_haos_proxmox.sh");
+      if (fs.existsSync(haosScriptPath)) {
+        zip.file("install_haos_proxmox.sh", fs.readFileSync(haosScriptPath), {
+          unixPermissions: "755",
+        });
+      }
+
+      const haosReadmePath = path.join(maRootDir, "README_HAOS_PROXMOX.md");
+      if (fs.existsSync(haosReadmePath)) {
+        zip.file("README_HAOS_PROXMOX.md", fs.readFileSync(haosReadmePath));
+      }
+
       const zipBuffer = await zip.generateAsync({
         type: "nodebuffer",
+        platform: "UNIX",
         compression: "DEFLATE",
         compressionOptions: { level: 9 },
       });
