@@ -86,14 +86,8 @@ async def setup(
     return AiTalkRadioProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
-async def get_config_entries(
-    mass: MusicAssistant,
-    instance_id: str | None = None,
-    action: str | None = None,
-    values: dict[str, ConfigValueType] | None = None,
-) -> tuple[ConfigEntry, ...]:
-    """Return Config entries to configure this provider."""
-    del mass, instance_id, action, values
+def _build_config_entries() -> tuple[ConfigEntry, ...]:
+    """Build Config entries for AI Talk Radio Studio."""
     voice_options = [
         ConfigValueOption("Orus (Masculin - Studio)", "Orus"),
         ConfigValueOption("Charon (Masculin - Grav)", "Charon"),
@@ -118,6 +112,7 @@ async def get_config_entries(
             key=CONF_GEMINI_API_KEY,
             type=ConfigEntryType.SECURE_STRING,
             label="Gemini API Key",
+            default_value="",
             required=True,
             description="Cheia API Google Gemini folosită pentru cercetare, script, voci TTS și muzică.",
         ),
@@ -279,12 +274,30 @@ async def get_config_entries(
     )
 
 
+async def get_config_entries(
+    mass: MusicAssistant,
+    instance_id: str | None = None,
+    action: str | None = None,
+    values: dict[str, ConfigValueType] | None = None,
+) -> tuple[ConfigEntry, ...]:
+    """Return Config entries to configure this provider (module-level compatibility)."""
+    del mass, instance_id, action, values
+    return _build_config_entries()
+
+
 class AiTalkRadioProvider(MusicProvider):
     """Configurable AI Talk Radio MusicProvider for Music Assistant."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._generation_locks: dict[str, asyncio.Lock] = {}
+
+    async def get_config_entries(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[ConfigEntry, ...]:
+        """Return Config entries to configure this provider (MA 2.5+ instance method)."""
+        del args, kwargs
+        return _build_config_entries()
 
     @property
     def cache_dir(self) -> str:

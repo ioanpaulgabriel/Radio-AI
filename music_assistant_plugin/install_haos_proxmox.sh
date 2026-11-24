@@ -72,9 +72,12 @@ fi
 echo "      Salvat persistent in: ${PERSIST_PLUGIN_DIR}"
 
 # 3. Gaseste containerul Music Assistant Add-on
-if ! command -v docker >/dev/null 2>&1; then
-  echo "EROARE: Comanda 'docker' nu este disponibila in acest shell."
-  echo "In Proxmox VM Console, la promptul 'ha >', tasteaza 'login' si apasa Enter, apoi ruleaza din nou."
+if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+  echo "EROARE: Docker nu este accesibil din acest terminal (Protection Mode activ sau shell izolat)."
+  echo "Ai 2 optiuni rapide:"
+  echo "  A) In Home Assistant -> Settings -> Add-ons -> Advanced SSH & Web Terminal -> dezactiveaza 'Protection mode' si reporneste add-on-ul."
+  echo "  B) In Proxmox -> VM Home Assistant -> Console -> tasteaza 'login' + Enter si ruleaza:"
+  echo "     sh /mnt/data/supervisor/homeassistant/custom_ma_providers/install_haos_proxmox.sh"
   exit 1
 fi
 
