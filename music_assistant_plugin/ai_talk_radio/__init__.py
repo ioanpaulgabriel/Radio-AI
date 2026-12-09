@@ -62,6 +62,9 @@ CONF_INCLUDE_TRACK_COMMENTARY = "include_track_commentary"
 CONF_SEED_QUERY = "seed_query"
 CONF_NEWS_BG_STYLE = "news_bg_style"
 CONF_NEWS_BG_VOLUME = "news_bg_volume"
+CONF_DJ_ANY_QUEUE = "dj_over_any_queue"
+CONF_DJ_ANY_QUEUE_STATION = "dj_over_any_queue_station"
+CONF_DJ_ANY_QUEUE_PLAYER = "dj_over_any_queue_player"
 
 # Quick Custom Station & Global Defaults
 CONF_QUICK_ENABLED = "quick_station_enabled"
@@ -232,6 +235,39 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             label="Volum fundal știri / DJ (% între 0 și 50)",
             default_value=22,
             required=False,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_ANY_QUEUE,
+            type=ConfigEntryType.BOOLEAN,
+            label="Mod AI DJ peste orice playlist / coadă activă (inclusiv Infinite Mix)",
+            default_value=False,
+            required=False,
+            description="Dacă este activat, AI DJ-ul injectează automat știri, vreme și tranziții în orice playlist sau Infinite Mix pornit pe player.",
+        ),
+        ConfigEntry(
+            key=CONF_DJ_ANY_QUEUE_STATION,
+            type=ConfigEntryType.STRING,
+            label="Post folosit pentru modul AI DJ peste coadă activă",
+            default_value="",
+            options=[
+                ConfigValueOption("Primul post disponibil (sau Custom rapid)", ""),
+                *[
+                    ConfigValueOption(f"{st.get('name', st.get('id'))} ({st.get('stationType', 'Show')})", str(st.get("id")))
+                    for st in _load_bundled_presets()
+                    if st.get("id")
+                ],
+                ConfigValueOption("Post Custom Rapid (dacă e activ)", "quick-custom-station"),
+            ],
+            required=False,
+            depends_on=CONF_DJ_ANY_QUEUE,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_ANY_QUEUE_PLAYER,
+            type=ConfigEntryType.STRING,
+            label="Filtru nume player pentru AI DJ peste coadă (gol = toate playerele)",
+            default_value="",
+            required=False,
+            depends_on=CONF_DJ_ANY_QUEUE,
         ),
         ConfigEntry(
             key=CONF_REFRESH_MINUTES,
@@ -636,7 +672,12 @@ class AiTalkRadioProvider(MusicProvider):
         cover = station.get("coverImage")
         if isinstance(cover, str) and cover.startswith("http"):
             radio.metadata.images = [
-                MediaItemImage(type=ImageType.THUMB, path=cover, provider=self.instance_id)
+                MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=cover,
+                    provider=self.instance_id,
+                    remotely_accessible=True,
+                )
             ]
         return radio
 
@@ -672,7 +713,12 @@ class AiTalkRadioProvider(MusicProvider):
         cover = station.get("coverImage")
         if isinstance(cover, str) and cover.startswith("http"):
             playlist.metadata.images = [
-                MediaItemImage(type=ImageType.THUMB, path=cover, provider=self.instance_id)
+                MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=cover,
+                    provider=self.instance_id,
+                    remotely_accessible=True,
+                )
             ]
         return playlist
 
@@ -687,23 +733,42 @@ class AiTalkRadioProvider(MusicProvider):
         name = str(station.get("name") or sid)
         inf = station.get("infiniteMode") or {}
         seg_style = str(inf.get("segmentStyle") or "full_mix")
-        style_label = {
-            "news_weather": "Știri & Meteo",
-            "dj_cohost_banter": "AI DJ & Trivia",
-            "full_mix": "Știri, Meteo & AI DJ",
-        }.get(seg_style, "AI Radio Break")
+        include_weather = bool(station.get("includeWeather", True))
+        include_trivia = bool(inf.get("includeTrackCommentary", True))
+
+        if seq == 1:
+            if seg_style == "dj_cohost_banter":
+                title_label = "Intro + DJ & Trivia"
+            elif include_weather:
+                title_label = "Intro + Vreme + Știri"
+            else:
+                title_label = "Intro + Știri Live"
+        else:
+            if seg_style == "news_weather":
+                title_label = "Știri Live + Vreme" if include_weather else "Buletin Știri Live"
+            elif seg_style == "dj_cohost_banter":
+                title_label = "Tranziție + Trivia piesă" if (include_trivia and seq % 2 == 0) else "DJ + Co-Host & Știri"
+            else:
+                if include_trivia and seq % 3 == 2:
+                    title_label = "Tranziție + Trivia piesă"
+                elif seq % 3 == 0:
+                    title_label = "Știri + Reacții ascultători"
+                else:
+                    title_label = "Știri Live + Vreme" if include_weather else "Știri Live & DJ"
+
         dj_name = str((station.get("dj") or {}).get("name") or "AI DJ")
         cohost = station.get("coHost") or {}
-        artist_label = (
+        dj_label = (
             f"{dj_name} & {cohost.get('name')}"
             if cohost.get("enabled") and cohost.get("name")
             else dj_name
         )
+        artist_label = f"{dj_label} · {name}"
         artist_id = f"artist:{sid}"
         track = Track(
             item_id=item_id,
             provider=self.instance_id,
-            name=f"{name} — {style_label} #{seq}",
+            name=title_label,
             duration=45,
             provider_mappings={
                 ProviderMapping(
@@ -729,11 +794,16 @@ class AiTalkRadioProvider(MusicProvider):
             ],
             position=position,
         )
-        track.metadata.description = f"Segment live generat din mers ({style_label}) pentru {name}."
+        track.metadata.description = f"Intervenție AI #{seq} ({title_label}) pentru {name}."
         cover = station.get("coverImage")
         if isinstance(cover, str) and cover.startswith("http"):
             track.metadata.images = [
-                MediaItemImage(type=ImageType.THUMB, path=cover, provider=self.instance_id)
+                MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=cover,
+                    provider=self.instance_id,
+                    remotely_accessible=True,
+                )
             ]
         return track
 
@@ -945,8 +1015,10 @@ class AiTalkRadioProvider(MusicProvider):
         sid = str(station["id"])
         inf = station.get("infiniteMode") or {}
         every_n = max(1, min(10, int(inf.get("songsBetweenBreaks") or 2)))
+        breaks_in_batch = max(3, min(6, max(4, 12 // every_n)))
+        initial_track_count = min(20, every_n * breaks_in_batch)
 
-        real_tracks = await self._pick_real_tracks(station, count=every_n * 2)
+        real_tracks = await self._pick_real_tracks(station, count=initial_track_count)
         if not real_tracks:
             # If user's MA library has no tracks yet, still start with an AI segment
             seg1 = self._make_segment_track(station, 1, position=0)
@@ -1046,13 +1118,21 @@ class AiTalkRadioProvider(MusicProvider):
     ) -> SearchResults:
         """Search configured AI Radio stations and Infinite Playlists."""
         q = search_query.lower().strip()
-        matching_stations = [
-            st
-            for st in self._get_stations()
-            if q in str(st.get("name", "")).lower()
-            or q in str(st.get("stationType", "")).lower()
-            or q in str(st.get("slogan", "")).lower()
-        ][:limit]
+        q_tokens = [tok for tok in re.split(r"[\s()—\-]+", q) if tok]
+        matching_stations: list[dict[str, Any]] = []
+        for st in self._get_stations():
+            hay = " ".join(
+                [
+                    str(st.get("name", "")),
+                    str(st.get("stationType", "")),
+                    str(st.get("slogan", "")),
+                    "ai radio infinit",
+                ]
+            ).lower()
+            if not q or q in hay or (q_tokens and all(tok in hay for tok in q_tokens)):
+                matching_stations.append(st)
+                if len(matching_stations) >= limit:
+                    break
 
         radios = (
             [self._station_to_radio(st) for st in matching_stations]
@@ -1068,7 +1148,7 @@ class AiTalkRadioProvider(MusicProvider):
             if MediaType.PLAYLIST in media_types
             else []
         )
-        return SearchResults(radios=radios, playlists=playlists)
+        return SearchResults(radio=radios, playlists=playlists)
 
     async def _resolve_ma_playlist_paths(self, playlist_name: str) -> list[str]:
         """Find local track paths from a named Music Assistant playlist for static-radio interludes."""
@@ -1243,23 +1323,133 @@ class AiTalkRadioProvider(MusicProvider):
                         seen_track_uris.append(q_uri)
 
             if not detected_sid:
+                if not self.config.get_value(CONF_DJ_ANY_QUEUE) or not bool(getattr(queue, "active", False)):
+                    return
+                player_filter = str(self.config.get_value(CONF_DJ_ANY_QUEUE_PLAYER) or "").strip().lower()
+                queue_label = str(getattr(queue, "display_name", "") or queue_id).lower()
+                if player_filter and player_filter not in queue_label:
+                    return
+
+                # Only overlay queues containing tracks (avoid interfering with pure 24/7 radio streams)
+                cur_idx = int(getattr(queue, "current_index", 0) or 0)
+                if cur_idx < 0 or cur_idx >= len(items):
+                    return
+                cur_item = items[cur_idx]
+                cur_uri = str(getattr(cur_item, "uri", "") or "")
+                if cur_uri.startswith(f"{self.instance_id}://") or "://radio/" in cur_uri or len(items) < 2:
+                    return
+
+                preferred_sid = str(self.config.get_value(CONF_DJ_ANY_QUEUE_STATION) or "").strip()
+                station = self._find_station(preferred_sid) if preferred_sid else None
+                if not station:
+                    all_st = self._get_stations()
+                    station = all_st[0] if all_st else None
+                if not station:
+                    return
+
+                sid = str(station["id"])
+                inf = station.get("infiniteMode") or {}
+                every_n = max(1, min(10, int(inf.get("songsBetweenBreaks") or 2)))
+
+                # Count tracks since previous AI segment up through cur_idx
+                tracks_since_break = 0
+                for check_i in range(cur_idx, -1, -1):
+                    if self._extract_seg_item_id(items[check_i]):
+                        break
+                    tracks_since_break += 1
+
+                if tracks_since_break < every_n:
+                    return
+
+                # Check if an AI segment is already scheduled next
+                upcoming_window = items[cur_idx + 1 : cur_idx + 2]
+                if any(self._extract_seg_item_id(u) for u in upcoming_window):
+                    return
+
+                session = self._queue_sessions.setdefault(
+                    queue_id,
+                    {
+                        "station_id": sid,
+                        "overlay_mode": True,
+                        "next_seq": 1,
+                        "recent_uris": [],
+                        "recent_topics": [],
+                        "last_extend_ts": 0.0,
+                        "last_inject_ts": 0.0,
+                        "last_inject_after_uri": "",
+                    },
+                )
+                session["overlay_mode"] = True
+                now = time.time()
+                if (now - float(session.get("last_inject_ts") or 0.0)) < 6.0:
+                    return
+                if cur_uri and cur_uri == session.get("last_inject_after_uri"):
+                    return
+
+                next_seq = int(session.get("next_seq") or 1)
+                session["next_seq"] = next_seq + 1
+                session["last_inject_ts"] = now
+                session["last_inject_after_uri"] = cur_uri
+
+                seg_id = f"seg:{sid}:{next_seq}"
+                prev_name = self._format_track_label(cur_item) or str(getattr(cur_item, "name", "") or "")
+                next_name = (
+                    self._format_track_label(items[cur_idx + 1]) or str(getattr(items[cur_idx + 1], "name", "") or "")
+                    if cur_idx + 1 < len(items)
+                    else ""
+                )
+                self._segment_contexts[seg_id] = {
+                    "station_id": sid,
+                    "seq": next_seq,
+                    "prev_track": prev_name,
+                    "next_track": next_name,
+                    "queue_id": queue_id,
+                }
+
+                try:
+                    next_opt = getattr(QueueOption, "NEXT", "next")
+                    await self.mass.player_queues.play_media(
+                        queue_id=queue_id,
+                        media=[f"{self.instance_id}://track/{seg_id}"],
+                        option=next_opt,
+                    )
+                    if seg_id not in self._pregen_started:
+                        self._pregen_started.add(seg_id)
+                        self.mass.create_task(self._pregenerate_segment_safe(station, seg_id, queue_id))
+                except Exception as err:
+                    self.logger.warning("Failed to inject AI DJ break into queue %s: %s", queue_id, err)
                 return
 
             station = self._find_station(detected_sid)
             if not station:
                 return
 
+            inf = station.get("infiniteMode") or {}
+            every_n = max(1, min(10, int(inf.get("songsBetweenBreaks") or 2)))
+
             session = self._queue_sessions.setdefault(
                 queue_id,
                 {
                     "station_id": detected_sid,
+                    "overlay_mode": False,
                     "next_seq": max_seq + 1,
                     "recent_uris": [],
                     "recent_topics": [],
                     "last_extend_ts": 0.0,
+                    "last_inject_ts": 0.0,
+                    "last_inject_after_uri": "",
                 },
             )
             session["station_id"] = detected_sid
+            if (
+                not session.get("overlay_mode")
+                and bool(self.config.get_value(CONF_DJ_ANY_QUEUE))
+                and seg_positions
+                and not self._extract_seg_item_id(items[-1])
+                and (len(items) - seg_positions[-1][0] - 1) > every_n
+            ):
+                session["overlay_mode"] = True
+
             if max_seq >= session.get("next_seq", 1):
                 session["next_seq"] = max_seq + 1
             for u in seen_track_uris[-25:]:
@@ -1272,8 +1462,8 @@ class AiTalkRadioProvider(MusicProvider):
             # 1. Pre-generate the next upcoming AI break in background while real music plays
             for idx, seg_id in seg_positions:
                 if idx >= cur_idx:
-                    prev_name = str(getattr(items[idx - 1], "name", "") or "") if idx > 0 else ""
-                    next_name = str(getattr(items[idx + 1], "name", "") or "") if idx + 1 < len(items) else ""
+                    prev_name = self._format_track_label(items[idx - 1]) if idx > 0 else ""
+                    next_name = self._format_track_label(items[idx + 1]) if idx + 1 < len(items) else ""
                     ctx = self._segment_contexts.setdefault(seg_id, {"station_id": detected_sid})
                     if prev_name:
                         ctx["prev_track"] = prev_name
@@ -1286,20 +1476,79 @@ class AiTalkRadioProvider(MusicProvider):
                         self.mass.create_task(self._pregenerate_segment_safe(station, seg_id, queue_id))
                     break
 
-            # 2. Infinitely extend queue when remaining items run low
-            inf = station.get("infiniteMode") or {}
-            if not inf.get("enabled", True):
-                return
-
             is_active = bool(getattr(queue, "active", False))
             if not is_active:
                 return
 
-            every_n = max(1, min(10, int(inf.get("songsBetweenBreaks") or 2)))
-            remaining_after_current = len(items) - cur_idx - 1
             now = time.time()
-            if remaining_after_current > every_n + 1:
+
+            # 1.5. Overlay Mode: inject recurring AI DJ breaks every N tracks into external playlists / Infinite Mix
+            if session.get("overlay_mode") and bool(self.config.get_value(CONF_DJ_ANY_QUEUE)):
+                player_filter = str(self.config.get_value(CONF_DJ_ANY_QUEUE_PLAYER) or "").strip().lower()
+                queue_label = str(getattr(queue, "display_name", "") or queue_id).lower()
+                player_matches = not player_filter or player_filter in queue_label
+                if player_matches and 0 <= cur_idx < len(items) - 1:
+                    cur_item = items[cur_idx]
+                    cur_uri = str(getattr(cur_item, "uri", "") or "")
+                    if self._extract_seg_item_id(cur_item) is None:
+                        tracks_since_break = 0
+                        for check_i in range(cur_idx, -1, -1):
+                            if self._extract_seg_item_id(items[check_i]):
+                                break
+                            tracks_since_break += 1
+
+                        upcoming_window = items[cur_idx + 1 : cur_idx + 2]
+                        has_next_seg = any(self._extract_seg_item_id(u) for u in upcoming_window)
+                        if (
+                            tracks_since_break >= every_n
+                            and not has_next_seg
+                            and (now - float(session.get("last_inject_ts") or 0.0)) >= 6.0
+                            and cur_uri != session.get("last_inject_after_uri")
+                        ):
+                            next_seq = int(session.get("next_seq") or (max_seq + 1))
+                            session["next_seq"] = next_seq + 1
+                            session["last_inject_ts"] = now
+                            session["last_inject_after_uri"] = cur_uri
+
+                            seg_id = f"seg:{detected_sid}:{next_seq}"
+                            prev_name = self._format_track_label(cur_item) or str(getattr(cur_item, "name", "") or "")
+                            next_name = self._format_track_label(items[cur_idx + 1]) or str(
+                                getattr(items[cur_idx + 1], "name", "") or ""
+                            )
+                            self._segment_contexts[seg_id] = {
+                                "station_id": detected_sid,
+                                "seq": next_seq,
+                                "prev_track": prev_name,
+                                "next_track": next_name,
+                                "queue_id": queue_id,
+                            }
+                            try:
+                                next_opt = getattr(QueueOption, "NEXT", "next")
+                                await self.mass.player_queues.play_media(
+                                    queue_id=queue_id,
+                                    media=[f"{self.instance_id}://track/{seg_id}"],
+                                    option=next_opt,
+                                )
+                                if seg_id not in self._pregen_started:
+                                    self._pregen_started.add(seg_id)
+                                    self.mass.create_task(self._pregenerate_segment_safe(station, seg_id, queue_id))
+                            except Exception as err:
+                                self.logger.warning("Failed to inject recurring AI DJ break into %s: %s", queue_id, err)
+
+            # 2. Infinitely extend queue when remaining items run low
+            if not inf.get("enabled", True):
                 return
+
+            remaining_after_current = len(items) - cur_idx - 1
+            if session.get("overlay_mode"):
+                # In overlay mode, only append new tracks when the original playlist itself is almost finished
+                if remaining_after_current > 2:
+                    return
+            else:
+                target_runway = max(10, every_n * 3 + 3)
+                if remaining_after_current > target_runway:
+                    return
+
             if (now - float(session.get("last_extend_ts") or 0.0)) < 4.0:
                 return
 

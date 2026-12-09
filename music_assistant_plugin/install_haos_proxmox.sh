@@ -33,25 +33,18 @@ if [ -n "${0:-}" ] && [ -f "$0" ]; then
   SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 fi
 
-if [ -n "$SCRIPT_DIR" ] && [ -d "${SCRIPT_DIR}/ai_talk_radio" ]; then
-  echo "[1/4] Copiez fisierele locale din ${SCRIPT_DIR}/ai_talk_radio..."
-  rm -rf "$PERSIST_PLUGIN_DIR"
-  cp -R "${SCRIPT_DIR}/ai_talk_radio" "$PERSIST_PLUGIN_DIR"
-  if [ -f "${SCRIPT_DIR}/install_haos_proxmox.sh" ] && [ "${SCRIPT_DIR}" != "${PERSIST_BASE}" ]; then
-    cp "${SCRIPT_DIR}/install_haos_proxmox.sh" "${PERSIST_BASE}/install_haos_proxmox.sh"
-    chmod +x "${PERSIST_BASE}/install_haos_proxmox.sh" || true
-  fi
-elif [ -n "$GITHUB_REPO" ]; then
+if [ -n "$GITHUB_REPO" ]; then
   echo "[1/4] Descarc pluginul de pe GitHub (${GITHUB_REPO}@${GITHUB_BRANCH})..."
   TMP_DIR=$(mktemp -d /tmp/ai_talk_radio_XXXXXX)
   trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
-  ARCHIVE_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${GITHUB_BRANCH}.tar.gz"
-  curl -fsSL "$ARCHIVE_URL" -o "${TMP_DIR}/repo.tar.gz"
+  CACHE_BUST=$(date +%s 2>/dev/null || echo 1)
+  ARCHIVE_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${GITHUB_BRANCH}.tar.gz?t=${CACHE_BUST}"
+  curl -fsSL -H "Cache-Control: no-cache" "$ARCHIVE_URL" -o "${TMP_DIR}/repo.tar.gz"
   tar -xzf "${TMP_DIR}/repo.tar.gz" -C "$TMP_DIR"
   FOUND_DIR=$(find "$TMP_DIR" -maxdepth 3 -type d -name "ai_talk_radio" | head -n 1 || true)
   if [ -z "$FOUND_DIR" ] || [ ! -f "${FOUND_DIR}/__init__.py" ]; then
     echo "EROARE: Nu am gasit folderul ai_talk_radio/ in arhiva GitHub (${ARCHIVE_URL})."
-    echo "Verifica sa fi urcat folderul ai_talk_radio/ in radacina repository-ului."
+    echo "Verifica sa fi urcat folderul ai_talk_radio/ in repository."
     exit 1
   fi
   rm -rf "$PERSIST_PLUGIN_DIR"
@@ -60,6 +53,18 @@ elif [ -n "$GITHUB_REPO" ]; then
   if [ -n "$FOUND_SCRIPT" ]; then
     cp "$FOUND_SCRIPT" "${PERSIST_BASE}/install_haos_proxmox.sh"
     chmod +x "${PERSIST_BASE}/install_haos_proxmox.sh" || true
+  fi
+elif [ -n "$SCRIPT_DIR" ] && [ -d "${SCRIPT_DIR}/ai_talk_radio" ]; then
+  if [ "${SCRIPT_DIR}" = "${PERSIST_BASE}" ]; then
+    echo "[1/4] Folosesc fisierele locale deja aflate in ${PERSIST_PLUGIN_DIR}..."
+  else
+    echo "[1/4] Copiez fisierele locale din ${SCRIPT_DIR}/ai_talk_radio..."
+    rm -rf "$PERSIST_PLUGIN_DIR"
+    cp -R "${SCRIPT_DIR}/ai_talk_radio" "$PERSIST_PLUGIN_DIR"
+    if [ -f "${SCRIPT_DIR}/install_haos_proxmox.sh" ]; then
+      cp "${SCRIPT_DIR}/install_haos_proxmox.sh" "${PERSIST_BASE}/install_haos_proxmox.sh"
+      chmod +x "${PERSIST_BASE}/install_haos_proxmox.sh" || true
+    fi
   fi
 elif [ -d "$PERSIST_PLUGIN_DIR" ] && [ -f "${PERSIST_PLUGIN_DIR}/__init__.py" ]; then
   echo "[1/4] Folosesc copia persistenta existenta din ${PERSIST_PLUGIN_DIR}..."
