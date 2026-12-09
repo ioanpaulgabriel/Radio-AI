@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Sequence
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -225,8 +226,11 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             key=CONF_NEWS_BG_STYLE,
             type=ConfigEntryType.STRING,
             label="Fundal muzical la știri / intervenții AI",
-            default_value="news",
-            options=ambient_options,
+            default_value="",
+            options=[
+                ConfigValueOption("Folosește setarea postului (preset)", ""),
+                *ambient_options,
+            ],
             required=False,
         ),
         ConfigEntry(
@@ -272,8 +276,8 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
         ConfigEntry(
             key=CONF_REFRESH_MINUTES,
             type=ConfigEntryType.INTEGER,
-            label="Interval cache știri & emisiuni statice (minute)",
-            default_value=60,
+            label="Interval cache știri & emisiuni (minute, modificarea setărilor regenerează instant)",
+            default_value=15,
             required=False,
         ),
         ConfigEntry(
@@ -311,8 +315,8 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
         ConfigEntry(
             key=CONF_QUICK_CITY,
             type=ConfigEntryType.STRING,
-            label="Oraș / Comună (pentru meteo live)",
-            default_value="Miroslava, Iasi",
+            label="Oraș / Comună pentru meteo live (gol = orașul fiecărui post)",
+            default_value="",
             required=False,
         ),
         ConfigEntry(
@@ -440,6 +444,7 @@ class AiTalkRadioProvider(MusicProvider):
     async def loaded_in_mass(self) -> None:
         """Subscribe to Music Assistant player queue events for background pre-gen & infinite queue extension."""
         await super().loaded_in_mass()
+        self._invalidate_cached_audio(static_only=False)
         try:
             self._unsub_events = self.mass.subscribe(
                 self._on_mass_event,
@@ -484,14 +489,59 @@ class AiTalkRadioProvider(MusicProvider):
             except Exception:
                 pass
 
+    def _invalidate_cached_audio(self, static_only: bool = True) -> None:
+        """Clear research cache and stale generated MP3 files (on Sync, settings change, or reload)."""
+        self._research_cache.clear()
+        if not static_only:
+            self._pregen_started.clear()
+        try:
+            for fname in os.listdir(self.cache_dir):
+                if not fname.endswith(".mp3"):
+                    continue
+                if static_only and fname.startswith("seg_"):
+                    continue
+                try:
+                    os.remove(os.path.join(self.cache_dir, fname))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def _station_config_hash(station: dict[str, Any]) -> str:
+        """Stable hash of station sources, voices, mix, city, and infinite settings."""
+        key_payload = {
+            "name": station.get("name"),
+            "stationType": station.get("stationType"),
+            "language": station.get("language"),
+            "city": station.get("city"),
+            "includeWeather": station.get("includeWeather"),
+            "durationMinutes": station.get("durationMinutes"),
+            "tone": station.get("tone"),
+            "humorLevel": station.get("humorLevel"),
+            "jingleIntro": station.get("jingleIntro"),
+            "dj": station.get("dj"),
+            "coHost": station.get("coHost"),
+            "callers": station.get("callers"),
+            "sources": station.get("sources"),
+            "audioMix": station.get("audioMix"),
+            "infiniteMode": station.get("infiniteMode"),
+        }
+        encoded = json.dumps(key_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha1(encoded).hexdigest()[:10]
+
     def _parse_extra_sources(self) -> list[dict[str, Any]]:
         extras: list[dict[str, Any]] = []
-        for i, u in enumerate(str(self.config.get_value(CONF_QUICK_WEBSITES) or "").split(",")):
-            if u.strip():
-                extras.append({"id": f"ma-w-{i}", "type": "website", "label": u.strip(), "value": u.strip()})
-        for i, u in enumerate(str(self.config.get_value(CONF_QUICK_FACEBOOK) or "").split(",")):
-            if u.strip():
-                extras.append({"id": f"ma-fb-{i}", "type": "facebook", "label": u.strip(), "value": u.strip()})
+        raw_sites = str(self.config.get_value(CONF_QUICK_WEBSITES) or "")
+        for i, u in enumerate(re.split(r"[\s,;]+", raw_sites)):
+            val = u.strip()
+            if val:
+                extras.append({"id": f"ma-w-{i}", "type": "website", "label": val, "value": val})
+        raw_fb = str(self.config.get_value(CONF_QUICK_FACEBOOK) or "")
+        for i, u in enumerate(re.split(r"[\s,;]+", raw_fb)):
+            val = u.strip()
+            if val:
+                extras.append({"id": f"ma-fb-{i}", "type": "facebook", "label": val, "value": val})
         topic_val = str(self.config.get_value(CONF_QUICK_TOPICS) or "").strip()
         if topic_val and topic_val != "Știri locale și muzică bună":
             extras.append({"id": "ma-t-0", "type": "topic", "label": "MA Editorial", "value": topic_val})
@@ -506,6 +556,7 @@ class AiTalkRadioProvider(MusicProvider):
         ma_playlist = str(self.config.get_value(CONF_QUICK_MA_PLAYLIST) or "").strip()
         ma_seed = str(self.config.get_value(CONF_SEED_QUERY) or "").strip()
         ma_city = str(self.config.get_value(CONF_QUICK_CITY) or "").strip()
+        bg_style = str(self.config.get_value(CONF_NEWS_BG_STYLE) or "").strip()
 
         default_inf = {
             "enabled": True,
@@ -524,24 +575,20 @@ class AiTalkRadioProvider(MusicProvider):
             inf["songsBetweenBreaks"] = max(1, min(10, int(self.config.get_value(CONF_SONGS_BETWEEN_BREAKS) or 2)))
             inf["segmentStyle"] = str(self.config.get_value(CONF_SEGMENT_STYLE) or "full_mix")
             inf["includeTrackCommentary"] = bool(self.config.get_value(CONF_INCLUDE_TRACK_COMMENTARY))
-            if ma_playlist:
-                inf["playlistName"] = ma_playlist
-                audio_mix["interludeMaPlaylist"] = ma_playlist
-            if ma_seed:
-                inf["seedQuery"] = ma_seed
-            bg_style = str(self.config.get_value(CONF_NEWS_BG_STYLE) or "").strip()
-            if bg_style:
-                audio_mix["ambientStyle"] = bg_style
             bg_vol_pct = self.config.get_value(CONF_NEWS_BG_VOLUME)
             if bg_vol_pct is not None:
                 audio_mix["ambientVolume"] = max(0.0, min(0.5, float(bg_vol_pct) / 100.0))
-            if ma_city:
-                st["city"] = ma_city
-        else:
-            if not inf.get("playlistName") and ma_playlist:
-                inf["playlistName"] = ma_playlist
-            if not inf.get("seedQuery") and ma_seed:
-                inf["seedQuery"] = ma_seed
+
+        # Always honor explicit non-empty overrides entered in MA Provider Settings
+        if ma_playlist:
+            inf["playlistName"] = ma_playlist
+            audio_mix["interludeMaPlaylist"] = ma_playlist
+        if ma_seed:
+            inf["seedQuery"] = ma_seed
+        if ma_city:
+            st["city"] = ma_city
+        if bg_style:
+            audio_mix["ambientStyle"] = bg_style
 
         extra_sources = self._parse_extra_sources()
         if extra_sources:
@@ -709,7 +756,7 @@ class AiTalkRadioProvider(MusicProvider):
         ).strip()
         playlist.metadata.genres = {stype, "AI Radio", "Infinite"}
         if hasattr(playlist, "cache_checksum"):
-            playlist.cache_checksum = str(int(time.time() // 300))
+            playlist.cache_checksum = self._station_config_hash(station)
         cover = station.get("coverImage")
         if isinstance(cover, str) and cover.startswith("http"):
             playlist.metadata.images = [
@@ -821,7 +868,8 @@ class AiTalkRadioProvider(MusicProvider):
             return None
 
     async def get_library_radios(self) -> AsyncGenerator[Radio, None]:
-        """Yield all configured AI Radio stations into Music Assistant's Radio library."""
+        """Yield all configured AI Radio stations and invalidate stale cached broadcasts on sync."""
+        self._invalidate_cached_audio(static_only=True)
         for st in self._get_stations():
             yield self._station_to_radio(st)
 
@@ -1183,11 +1231,11 @@ class AiTalkRadioProvider(MusicProvider):
 
     async def _ensure_station_mp3(self, station: dict[str, Any]) -> str:
         sid = str(station["id"])
-        lock = self._generation_locks.setdefault(sid, asyncio.Lock())
-        mp3_path = os.path.join(self.cache_dir, f"{sid}.mp3")
-        refresh_mins = int(
-            station.get("refreshMinutes") or self.config.get_value(CONF_REFRESH_MINUTES) or 60
-        )
+        cfg_hash = self._station_config_hash(station)
+        lock = self._generation_locks.setdefault(f"{sid}_{cfg_hash}", asyncio.Lock())
+        mp3_path = os.path.join(self.cache_dir, f"{sid}_{cfg_hash}.mp3")
+        ma_refresh = self.config.get_value(CONF_REFRESH_MINUTES)
+        refresh_mins = int(ma_refresh or station.get("refreshMinutes") or 15)
 
         async with lock:
             if os.path.exists(mp3_path):
@@ -1221,9 +1269,10 @@ class AiTalkRadioProvider(MusicProvider):
         parsed = self._parse_segment_id(seg_item_id)
         seq = parsed[1] if parsed else 1
         sid = str(station["id"])
+        cfg_hash = self._station_config_hash(station)
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", seg_item_id)
-        mp3_path = os.path.join(self.cache_dir, f"{safe_id}.mp3")
-        lock = self._generation_locks.setdefault(seg_item_id, asyncio.Lock())
+        mp3_path = os.path.join(self.cache_dir, f"{safe_id}_{cfg_hash}.mp3")
+        lock = self._generation_locks.setdefault(f"{seg_item_id}_{cfg_hash}", asyncio.Lock())
 
         async with lock:
             if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 4000:
@@ -1277,10 +1326,38 @@ class AiTalkRadioProvider(MusicProvider):
         uri = str(getattr(qitem, "uri", "") or "").split("?", 1)[0]
         if "/track/seg:" in uri:
             return "seg:" + uri.split("/track/seg:", 1)[1]
+        sd = getattr(qitem, "streamdetails", None)
+        sd_id = str(getattr(sd, "item_id", "") or "") if sd else ""
+        if sd_id.startswith("seg:"):
+            return sd_id
         media_item = getattr(qitem, "media_item", None)
-        mid = str(getattr(media_item, "item_id", "") or "") if media_item else ""
-        if mid.startswith("seg:"):
-            return mid
+        if media_item:
+            mid = str(getattr(media_item, "item_id", "") or "")
+            if mid.startswith("seg:"):
+                return mid
+            for pm in getattr(media_item, "provider_mappings", None) or []:
+                pm_id = str(getattr(pm, "item_id", "") or "")
+                if pm_id.startswith("seg:"):
+                    return pm_id
+        return None
+
+    def _extract_radio_station_id(self, qitem: Any) -> str | None:
+        uri = str(getattr(qitem, "uri", "") or "").split("?", 1)[0]
+        if (uri.startswith(f"{self.instance_id}://") or uri.startswith(f"{self.domain}://")) and "/radio/" in uri:
+            return uri.split("/radio/", 1)[1]
+        sd = getattr(qitem, "streamdetails", None)
+        if sd and getattr(sd, "provider", "") == self.instance_id and getattr(sd, "media_type", None) == MediaType.RADIO:
+            return str(getattr(sd, "item_id", "") or "") or None
+        media_item = getattr(qitem, "media_item", None)
+        if media_item and getattr(media_item, "media_type", None) == MediaType.RADIO:
+            if getattr(media_item, "provider", "") == self.instance_id:
+                return str(getattr(media_item, "item_id", "") or "") or None
+            for pm in getattr(media_item, "provider_mappings", None) or []:
+                if (
+                    getattr(pm, "provider_instance", "") == self.instance_id
+                    or getattr(pm, "provider_domain", "") == self.domain
+                ):
+                    return str(getattr(pm, "item_id", "") or "") or None
         return None
 
     async def _handle_queue_event(self, queue_id: str) -> None:
@@ -1323,6 +1400,97 @@ class AiTalkRadioProvider(MusicProvider):
                         seen_track_uris.append(q_uri)
 
             if not detected_sid:
+                cur_idx = int(getattr(queue, "current_index", 0) or 0)
+                if cur_idx < 0 or cur_idx >= len(items):
+                    return
+                cur_item = items[cur_idx]
+                cur_uri = str(getattr(cur_item, "uri", "") or "")
+
+                # Auto-expand a newly started AI Talk Radio station into a visible Infinite Playlist (UP NEXT)!
+                radio_sid = self._extract_radio_station_id(cur_item)
+                if radio_sid and len(items) <= 2 and bool(getattr(queue, "active", False)):
+                    station = self._find_station(radio_sid)
+                    if station and (station.get("infiniteMode") or {}).get("enabled", True):
+                        now = time.time()
+                        session = self._queue_sessions.setdefault(
+                            queue_id,
+                            {
+                                "station_id": radio_sid,
+                                "overlay_mode": False,
+                                "next_seq": 2,
+                                "recent_uris": [],
+                                "recent_topics": [],
+                                "last_extend_ts": 0.0,
+                                "last_inject_ts": 0.0,
+                                "last_inject_after_uri": "",
+                                "last_radio_bootstrap_ts": 0.0,
+                            },
+                        )
+                        if (now - float(session.get("last_radio_bootstrap_ts") or 0.0)) >= 8.0:
+                            session["last_radio_bootstrap_ts"] = now
+                            session["station_id"] = radio_sid
+                            session["overlay_mode"] = False
+                            inf = station.get("infiniteMode") or {}
+                            every_n = max(1, min(10, int(inf.get("songsBetweenBreaks") or 2)))
+                            breaks_in_batch = max(3, min(5, max(3, 10 // every_n)))
+                            initial_count = min(16, every_n * breaks_in_batch)
+                            real_tracks = await self._pick_real_tracks(
+                                station,
+                                count=initial_count,
+                                exclude_uris=set(session.get("recent_uris") or []),
+                            )
+                            if real_tracks:
+                                media_uris: list[str] = []
+                                seq = max(2, int(session.get("next_seq") or 2))
+                                idx_pos = 0
+                                first_seg_id: str | None = None
+                                while idx_pos < len(real_tracks):
+                                    chunk = real_tracks[idx_pos : idx_pos + every_n]
+                                    for trk in chunk:
+                                        if getattr(trk, "uri", None):
+                                            media_uris.append(trk.uri)
+                                    seg_id = f"seg:{radio_sid}:{seq}"
+                                    if first_seg_id is None:
+                                        first_seg_id = seg_id
+                                    prev_lbl = self._format_track_label(chunk[-1]) if chunk else ""
+                                    nxt_idx = idx_pos + every_n
+                                    nxt_lbl = (
+                                        self._format_track_label(real_tracks[nxt_idx])
+                                        if nxt_idx < len(real_tracks)
+                                        else ""
+                                    )
+                                    self._segment_contexts[seg_id] = {
+                                        "station_id": radio_sid,
+                                        "seq": seq,
+                                        "prev_track": prev_lbl,
+                                        "next_track": nxt_lbl,
+                                        "queue_id": queue_id,
+                                    }
+                                    media_uris.append(f"{self.instance_id}://track/{seg_id}")
+                                    seq += 1
+                                    idx_pos += every_n
+                                session["next_seq"] = seq
+                                try:
+                                    add_opt = getattr(QueueOption, "ADD", "add")
+                                    await self.mass.player_queues.play_media(
+                                        queue_id=queue_id,
+                                        media=media_uris,
+                                        option=add_opt,
+                                    )
+                                    for trk in real_tracks:
+                                        if getattr(trk, "uri", None) and trk.uri not in session["recent_uris"]:
+                                            session["recent_uris"].append(trk.uri)
+                                    if first_seg_id and first_seg_id not in self._pregen_started:
+                                        self._pregen_started.add(first_seg_id)
+                                        self.mass.create_task(
+                                            self._pregenerate_segment_safe(station, first_seg_id, queue_id)
+                                        )
+                                except Exception as err:
+                                    self.logger.warning(
+                                        "Failed to auto-expand radio %s into infinite queue: %s", queue_id, err
+                                    )
+                    return
+
                 if not self.config.get_value(CONF_DJ_ANY_QUEUE) or not bool(getattr(queue, "active", False)):
                     return
                 player_filter = str(self.config.get_value(CONF_DJ_ANY_QUEUE_PLAYER) or "").strip().lower()
@@ -1331,11 +1499,6 @@ class AiTalkRadioProvider(MusicProvider):
                     return
 
                 # Only overlay queues containing tracks (avoid interfering with pure 24/7 radio streams)
-                cur_idx = int(getattr(queue, "current_index", 0) or 0)
-                if cur_idx < 0 or cur_idx >= len(items):
-                    return
-                cur_item = items[cur_idx]
-                cur_uri = str(getattr(cur_item, "uri", "") or "")
                 if cur_uri.startswith(f"{self.instance_id}://") or "://radio/" in cur_uri or len(items) < 2:
                     return
 

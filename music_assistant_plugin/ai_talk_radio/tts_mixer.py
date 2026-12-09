@@ -621,6 +621,13 @@ async def generate_station_broadcast_mp3(
         else "- Do NOT include phone callers; keep it studio-only."
     )
 
+    configured_sources = [
+        f"- [{s.get('type', 'source')}] {s.get('label') or s.get('value')}: {s.get('value')}"
+        for s in (station.get("sources") or [])
+        if str(s.get("value") or "").strip()
+    ]
+    sources_block = "\n".join(configured_sources) if configured_sources else "- General local news & station theme"
+
     script_prompt = f"""You are writing a complete spoken radio broadcast for "{station_name}" (Format: {station_type}, Language: {lang}).
 Duration target: ~{duration_min} minutes (~{target_words} words).
 Tone: {tone}. Humor level: {humor}.
@@ -629,10 +636,13 @@ Main DJ / Moderator: {dj_name} ({dj.get('gender', 'Male')}, {dj_style}).
 {cohost_rule}
 {caller_rule}
 
+CONFIGURED SOURCES TO COVER:
+{sources_block}
+
 Strict Formatting Rules:
 1. Write ONLY spoken dialogue lines in `{lang}` formatted as `SpeakerName: dialogue` (no markdown bullets or stage paragraphs).
 2. Divide the show into 2-3 news/topic/music segments and place `[NEWS_BREAK]` on its own line between segments so music plays between stories.
-3. Keep facts grounded strictly in the RESEARCH below (including live weather/time if present).
+3. Explicitly read, summarize, and discuss news/information from the CONFIGURED SOURCES & RESEARCH below (and live weather/time if present). If a website/Facebook page had minimal scraped text, use your Google Search tool (`site:...`) to pull real recent stories from that exact URL/domain.
 
 RESEARCH:
 {research_text}
@@ -865,18 +875,28 @@ async def generate_live_segment_mp3(
         joined_recent = "; ".join(recent_topics[-8:])
         avoid_block = f"\nAlready covered earlier in this radio session (DO NOT repeat these news/topics): {joined_recent}\nPick DIFFERENT fresh angles, newer posts, or different tracks/trivia.\n"
 
+    configured_sources = [
+        f"- [{s.get('type', 'source')}] {s.get('label') or s.get('value')}: {s.get('value')}"
+        for s in (station.get("sources") or [])
+        if str(s.get("value") or "").strip()
+    ]
+    sources_block = "\n".join(configured_sources) if configured_sources else "- General local news & music stories"
+
     script_prompt = f"""You are producing live radio break #{segment_index} inside an infinite Music Assistant playlist for "{station_name}" (Type: {station_type}, Language: {lang}).
 Tone: {tone}. Humor level: {humor}.
 Main DJ: {dj_name} ({dj.get('gender', 'Male')}, {dj_style}).
 {cohost_rule}
 {style_instructions}
 
+CONFIGURED SOURCES TO COVER:
+{sources_block}
+
 TRACK FLOW CONTEXT:
 {track_ctx}
 {avoid_block}
 Strict Formatting Rules:
 1. Write ONLY spoken dialogue lines in `{lang}` formatted strictly as `SpeakerName: dialogue` (NO `[NEWS_BREAK]`, NO bullets, NO stage directions).
-2. Keep every factual news/weather statement grounded in RESEARCH below.
+2. Explicitly reference concrete news/stories/weather from the CONFIGURED SOURCES & RESEARCH below (and use Google Search `site:...` if a configured site needed JS/blocked direct scraping).
 3. On the very last line ONLY, output `TOPIC_SUMMARY: <concise 6-12 word summary of main news/topic covered>` so the next break avoids repeating it.
 
 RESEARCH:

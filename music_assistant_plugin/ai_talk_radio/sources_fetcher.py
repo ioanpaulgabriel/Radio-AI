@@ -63,43 +63,111 @@ def _normalize_facebook_url(url: str) -> list[str]:
     ]
 
 
+async def _http_get_text(session: aiohttp.ClientSession, url: str, headers: dict[str, str], timeout_sec: int = 12) -> tuple[int, str]:
+    """Fetch text over HTTP(S), retrying with ssl=False if a site has broken TLS chains."""
+    try:
+        async with session.get(
+            url,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+            allow_redirects=True,
+        ) as resp:
+            return resp.status, await resp.text(errors="ignore")
+    except aiohttp.ClientSSLError:
+        async with session.get(
+            url,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+            allow_redirects=True,
+            ssl=False,
+        ) as resp:
+            return resp.status, await resp.text(errors="ignore")
+
+
 async def fetch_website_content(session: aiohttp.ClientSession, url: str) -> str:
-    """Fetch and extract readable article/announcement text from a website URL."""
+    """Fetch and extract readable article/announcement text from a website URL (plus RSS autodiscovery)."""
     target = url.strip()
     if not target.startswith(("http://", "https://")):
         target = f"https://{target}"
+    domain = urlparse(target).netloc or target
     try:
-        async with session.get(target, headers=DEFAULT_HEADERS, timeout=aiohttp.ClientTimeout(total=12)) as resp:
-            if resp.status >= 400:
-                return f"[Website {target}: HTTP {resp.status}]"
-            html = await resp.text(errors="ignore")
+        status, html = await _http_get_text(
+            session,
+            target,
+            {**DEFAULT_HEADERS, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+            timeout_sec=14,
+        )
+        if status >= 400:
+            return (
+                f"### Website Source ({domain}): {target}\n"
+                f"- Direct HTTP fetch returned status {status}. "
+                f"IMPORTANT: Use Google Search grounding (`site:{domain}`) to retrieve today's latest news and posts from {target}."
+            )
+
         soup = BeautifulSoup(html, "html.parser")
+        rss_href = ""
+        rss_link = soup.find("link", attrs={"type": re.compile(r"application/(rss|atom)\+xml", re.I)})
+        if rss_link and rss_link.get("href"):
+            href = str(rss_link["href"]).strip()
+            if href.startswith("http"):
+                rss_href = href
+            elif href.startswith("/"):
+                parsed_t = urlparse(target)
+                rss_href = f"{parsed_t.scheme}://{parsed_t.netloc}{href}"
+
+        title = soup.title.string.strip() if soup.title and soup.title.string else target
+        meta_blocks: list[str] = []
+        for meta_key in ("og:title", "og:description", "description"):
+            m = soup.find("meta", attrs={"property": meta_key}) or soup.find("meta", attrs={"name": meta_key})
+            if m and m.get("content"):
+                mtxt = _clean_text(str(m["content"]), 500)
+                if mtxt and mtxt not in meta_blocks:
+                    meta_blocks.append(mtxt)
+
         for tag in soup(["script", "style", "noscript", "svg", "footer", "nav"]):
             tag.decompose()
 
-        title = soup.title.string.strip() if soup.title and soup.title.string else target
-        blocks: list[str] = []
-        for el in soup.find_all(["h1", "h2", "h3", "p", "li", "article"]):
+        blocks: list[str] = list(meta_blocks)
+        for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "article"]):
             txt = _clean_text(el.get_text(" ", strip=True), 600)
-            if len(txt) >= 25 and txt not in blocks:
+            if len(txt) >= 18 and txt not in blocks:
                 blocks.append(txt)
-            if len(blocks) >= 25:
+            if len(blocks) >= 28:
                 break
+
+        rss_section = ""
+        if rss_href and len(blocks) < 10:
+            rss_section = await fetch_rss_feed(session, rss_href)
+
         body = "\n- ".join(blocks) if blocks else _clean_text(soup.get_text(" ", strip=True), 2500)
-        return f"### Website: {title} ({target})\n- {body}"
+        if len(body) < 120 and not rss_section:
+            return (
+                f"### Website Source ({domain}): {target}\n"
+                f"- Page returned minimal static HTML (likely JavaScript-rendered). "
+                f"IMPORTANT: Use Google Search grounding (`site:{domain}`) to retrieve the latest articles/news from {target}."
+            )
+        combined = f"### Website: {title} ({target})\n- {body}"
+        if rss_section and not rss_section.startswith("[RSS"):
+            combined += f"\n\n{rss_section}"
+        return combined
     except Exception as err:
         LOGGER.debug("Website fetch failed for %s: %s", target, err)
-        return f"[Website {target}: unreachable ({err}); use search grounding for recent updates]"
+        return (
+            f"### Website Source ({domain}): {target}\n"
+            f"- Direct fetch failed ({err}). "
+            f"IMPORTANT: Use Google Search grounding (`site:{domain}`) to find latest updates from {target}."
+        )
 
 
 async def fetch_rss_feed(session: aiohttp.ClientSession, url: str) -> str:
     """Fetch and parse an RSS or Atom feed."""
     target = url.strip()
+    if not target.startswith(("http://", "https://")):
+        target = f"https://{target}"
     try:
-        async with session.get(target, headers=DEFAULT_HEADERS, timeout=aiohttp.ClientTimeout(total=12)) as resp:
-            if resp.status >= 400:
-                return f"[RSS {target}: HTTP {resp.status}]"
-            xml_text = await resp.text(errors="ignore")
+        status, xml_text = await _http_get_text(session, target, DEFAULT_HEADERS, timeout_sec=12)
+        if status >= 400:
+            return f"[RSS {target}: HTTP {status}]"
         root = ET.fromstring(xml_text)
         items: list[str] = []
         for item in root.findall(".//item")[:8]:
@@ -137,15 +205,14 @@ async def fetch_facebook_source(session: aiohttp.ClientSession, fb_url_or_handle
 
     for candidate in _normalize_facebook_url(raw):
         try:
-            async with session.get(
+            status, html = await _http_get_text(
+                session,
                 candidate,
-                headers={**DEFAULT_HEADERS, "Accept": "text/html,application/xhtml+xml"},
-                timeout=aiohttp.ClientTimeout(total=10),
-                allow_redirects=True,
-            ) as resp:
-                if resp.status >= 400:
-                    continue
-                html = await resp.text(errors="ignore")
+                {**DEFAULT_HEADERS, "Accept": "text/html,application/xhtml+xml"},
+                timeout_sec=10,
+            )
+            if status >= 400:
+                continue
             soup = BeautifulSoup(html, "html.parser")
             if soup.title and soup.title.string:
                 page_title = soup.title.string.strip()
