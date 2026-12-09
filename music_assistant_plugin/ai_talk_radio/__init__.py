@@ -57,6 +57,7 @@ CONF_REFRESH_MINUTES = "refresh_minutes"
 CONF_OVERRIDE_PRESETS = "override_presets_with_ma_settings"
 CONF_INFINITE_ENABLED = "infinite_enabled"
 CONF_MUSIC_SOURCE_MODE = "music_source_mode"
+CONF_MUSIC_PROVIDER_FILTER = "music_provider_filter"
 CONF_SONGS_BETWEEN_BREAKS = "songs_between_breaks"
 CONF_SEGMENT_STYLE = "segment_style"
 CONF_INCLUDE_TRACK_COMMENTARY = "include_track_commentary"
@@ -113,8 +114,32 @@ async def setup(
     return AiTalkRadioProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
-def _build_config_entries() -> tuple[ConfigEntry, ...]:
+def _build_config_entries(mass: MusicAssistant | None = None) -> tuple[ConfigEntry, ...]:
     """Build Config entries for AI Talk Radio Studio."""
+    music_provider_options = [
+        ConfigValueOption("Toți providerii activi (automat, fără piese indisponibile)", ""),
+    ]
+    if mass is not None:
+        try:
+            raw_providers = getattr(getattr(mass, "music", None), "providers", None)
+            if raw_providers is None:
+                raw_providers = getattr(mass, "providers", None)
+            prov_iter = raw_providers.values() if isinstance(raw_providers, dict) else (raw_providers or [])
+            seen_inst: set[str] = set()
+            for p in prov_iter:
+                if not isinstance(p, MusicProvider):
+                    continue
+                p_dom = str(getattr(p, "domain", "") or "")
+                p_inst = str(getattr(p, "instance_id", "") or "")
+                if not p_inst or p_dom in ("ai_talk_radio", "builtin") or p_inst in seen_inst:
+                    continue
+                if not getattr(p, "available", True):
+                    continue
+                seen_inst.add(p_inst)
+                p_name = str(getattr(p, "name", None) or p_dom or p_inst)
+                music_provider_options.append(ConfigValueOption(f"{p_name} ({p_dom})", p_inst))
+        except Exception:
+            pass
     voice_options = [
         ConfigValueOption("Orus (Masculin - Studio)", "Orus"),
         ConfigValueOption("Charon (Masculin - Grav)", "Charon"),
@@ -177,6 +202,14 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
                 ConfigValueOption("Shuffle pe toată librăria Music Assistant", "library_shuffle"),
                 ConfigValueOption("Radio Mode (piese similare după artist/piesă)", "similar_radio"),
             ],
+            required=False,
+        ),
+        ConfigEntry(
+            key=CONF_MUSIC_PROVIDER_FILTER,
+            type=ConfigEntryType.STRING,
+            label="Provider muzică folosit (gol = toți activi; alege dacă unul din provideri nu redă)",
+            default_value="",
+            options=music_provider_options,
             required=False,
         ),
         ConfigEntry(
@@ -417,8 +450,8 @@ async def get_config_entries(
     values: dict[str, ConfigValueType] | None = None,
 ) -> tuple[ConfigEntry, ...]:
     """Return Config entries to configure this provider (module-level compatibility)."""
-    del mass, instance_id, action, values
-    return _build_config_entries()
+    del instance_id, action, values
+    return _build_config_entries(mass)
 
 
 class AiTalkRadioProvider(MusicProvider):
@@ -439,7 +472,7 @@ class AiTalkRadioProvider(MusicProvider):
     ) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider (MA 2.5+ instance method)."""
         del args, kwargs
-        return _build_config_entries()
+        return _build_config_entries(self.mass)
 
     async def loaded_in_mass(self) -> None:
         """Subscribe to Music Assistant player queue events for background pre-gen & infinite queue extension."""
@@ -905,15 +938,78 @@ class AiTalkRadioProvider(MusicProvider):
             raise MediaNotFoundError(f"Station {sid} not found")
         return self._make_segment_track(st, seq)
 
+    def _is_playable_track(self, trk: Any, provider_filter: str = "") -> bool:
+        """Verify track is genuinely available and backed by an active MusicProvider (never broken/⚠️)."""
+        if getattr(trk, "provider", None) == self.instance_id:
+            return False
+        if not getattr(trk, "uri", None):
+            return False
+        if getattr(trk, "available", True) is False:
+            return False
+        dur = getattr(trk, "duration", None)
+        if isinstance(dur, (int, float)) and 0 < dur < 30:
+            return False
+
+        filt = provider_filter.strip().lower()
+        pms = list(getattr(trk, "provider_mappings", None) or [])
+        if pms:
+            for pm in pms:
+                if getattr(pm, "available", True) is False:
+                    continue
+                p_dom = str(getattr(pm, "provider_domain", "") or "")
+                p_inst = str(getattr(pm, "provider_instance", "") or "")
+                if p_dom == self.domain or p_inst == self.instance_id:
+                    continue
+                if filt and filt not in p_dom.lower() and filt not in p_inst.lower():
+                    continue
+                prov = self.mass.get_provider(p_inst) if p_inst else None
+                if prov is None and p_dom:
+                    prov = self.mass.get_provider(p_dom)
+                if prov is not None and not getattr(prov, "available", True):
+                    continue
+                if prov is not None:
+                    return True
+            return False
+
+        if filt:
+            t_prov = str(getattr(trk, "provider", "") or "").lower()
+            if filt not in t_prov:
+                return False
+        return True
+
+    def _resolve_track_uri(self, trk: Any, provider_filter: str = "") -> str | None:
+        """Return the safest playable URI (forcing matching provider mapping when filter is active)."""
+        filt = provider_filter.strip().lower()
+        pms = list(getattr(trk, "provider_mappings", None) or [])
+        if filt and pms:
+            for pm in pms:
+                if getattr(pm, "available", True) is False:
+                    continue
+                p_dom = str(getattr(pm, "provider_domain", "") or "")
+                p_inst = str(getattr(pm, "provider_instance", "") or "")
+                pm_id = str(getattr(pm, "item_id", "") or "")
+                if (filt in p_dom.lower() or filt in p_inst.lower()) and p_inst and pm_id:
+                    return f"{p_inst}://track/{pm_id}"
+        return getattr(trk, "uri", None)
+
+    @staticmethod
+    def _has_known_artist(trk: Any) -> bool:
+        artists = getattr(trk, "artists", None) or []
+        for a in artists:
+            aname = str(getattr(a, "name", "") or "").strip().lower()
+            if aname and aname not in ("[unknown]", "unknown", "unknown artist"):
+                return True
+        return False
+
     async def _get_playlist_tracks_from_ma(
-        self, playlist_name: str, limit: int = 40
+        self, playlist_name: str, limit: int = 60, provider_filter: str = ""
     ) -> list[Track]:
         candidates: list[Track] = []
         try:
             if playlist_name:
-                playlists = await self.mass.music.playlists.library_items(search=playlist_name, limit=8)
+                playlists = await self.mass.music.playlists.library_items(search=playlist_name, limit=10)
             else:
-                playlists = await self.mass.music.playlists.library_items(limit=8)
+                playlists = await self.mass.music.playlists.library_items(limit=12)
 
             for pl in playlists:
                 if getattr(pl, "provider", None) == self.instance_id:
@@ -922,7 +1018,7 @@ class AiTalkRadioProvider(MusicProvider):
                     continue
                 pl_tracks = await self.mass.music.playlists.tracks(pl.item_id, pl.provider)
                 for trk in pl_tracks:
-                    if getattr(trk, "provider", None) != self.instance_id and getattr(trk, "uri", None):
+                    if self._is_playable_track(trk, provider_filter):
                         candidates.append(trk)
                 if len(candidates) >= limit:
                     break
@@ -930,7 +1026,9 @@ class AiTalkRadioProvider(MusicProvider):
             self.logger.debug("Playlist track lookup failed (%s): %s", playlist_name, err)
         return candidates
 
-    async def _get_library_shuffle_tracks(self, limit: int = 50) -> list[Track]:
+    async def _get_library_shuffle_tracks(
+        self, limit: int = 160, provider_filter: str = ""
+    ) -> list[Track]:
         candidates: list[Track] = []
         try:
             try:
@@ -938,34 +1036,36 @@ class AiTalkRadioProvider(MusicProvider):
             except TypeError:
                 items = await self.mass.music.tracks.library_items(limit=limit)
             for trk in items:
-                if getattr(trk, "provider", None) != self.instance_id and getattr(trk, "uri", None):
+                if self._is_playable_track(trk, provider_filter):
                     candidates.append(trk)
         except Exception as err:
             self.logger.debug("Library track shuffle lookup failed: %s", err)
         return candidates
 
-    async def _get_similar_radio_tracks(self, seed_query: str, limit: int = 35) -> list[Track]:
+    async def _get_similar_radio_tracks(
+        self, seed_query: str, limit: int = 50, provider_filter: str = ""
+    ) -> list[Track]:
         candidates: list[Track] = []
         seed_track: Track | None = None
         try:
             if seed_query:
-                found = await self.mass.music.tracks.library_items(search=seed_query, limit=5)
+                found = await self.mass.music.tracks.library_items(search=seed_query, limit=15)
                 for trk in found:
-                    if getattr(trk, "provider", None) != self.instance_id:
+                    if self._is_playable_track(trk, provider_filter):
                         seed_track = trk
                         break
                 if not seed_track:
                     res = await self.mass.music.search(
                         search_query=seed_query,
                         media_types=[MediaType.TRACK],
-                        limit=5,
+                        limit=10,
                     )
                     for trk in getattr(res, "tracks", None) or []:
-                        if getattr(trk, "provider", None) != self.instance_id:
+                        if self._is_playable_track(trk, provider_filter):
                             seed_track = trk
                             break
             if not seed_track:
-                lib = await self._get_library_shuffle_tracks(limit=10)
+                lib = await self._get_library_shuffle_tracks(limit=40, provider_filter=provider_filter)
                 if lib:
                     seed_track = random.choice(lib)
 
@@ -978,7 +1078,7 @@ class AiTalkRadioProvider(MusicProvider):
                         limit=limit,
                     )
                     for trk in similar or []:
-                        if getattr(trk, "provider", None) != self.instance_id and getattr(trk, "uri", None):
+                        if self._is_playable_track(trk, provider_filter):
                             candidates.append(trk)
                 except Exception as sim_err:
                     self.logger.debug("similar_tracks fallback to artist/search: %s", sim_err)
@@ -1000,40 +1100,59 @@ class AiTalkRadioProvider(MusicProvider):
             or ""
         ).strip()
         seed_query = str(inf.get("seedQuery") or "").strip()
+        provider_filter = str(self.config.get_value(CONF_MUSIC_PROVIDER_FILTER) or "").strip()
         excluded = exclude_uris or set()
 
         pool: list[Track] = []
         if mode == "playlist":
-            pool = await self._get_playlist_tracks_from_ma(playlist_name, limit=max(30, count * 6))
+            pool = await self._get_playlist_tracks_from_ma(
+                playlist_name, limit=max(60, count * 8), provider_filter=provider_filter
+            )
         elif mode == "library_shuffle":
-            pool = await self._get_library_shuffle_tracks(limit=max(40, count * 6))
+            pool = await self._get_library_shuffle_tracks(
+                limit=max(160, count * 12), provider_filter=provider_filter
+            )
         elif mode == "similar_radio":
-            pool = await self._get_similar_radio_tracks(seed_query, limit=max(30, count * 6))
+            pool = await self._get_similar_radio_tracks(
+                seed_query, limit=max(50, count * 6), provider_filter=provider_filter
+            )
         else:
             pl_tracks, lib_tracks, sim_tracks = await asyncio.gather(
-                self._get_playlist_tracks_from_ma(playlist_name, limit=25),
-                self._get_library_shuffle_tracks(limit=30),
-                self._get_similar_radio_tracks(seed_query, limit=20) if seed_query else asyncio.sleep(0, result=[]),
+                self._get_playlist_tracks_from_ma(playlist_name, limit=50, provider_filter=provider_filter),
+                self._get_library_shuffle_tracks(limit=160, provider_filter=provider_filter),
+                (
+                    self._get_similar_radio_tracks(seed_query, limit=30, provider_filter=provider_filter)
+                    if seed_query
+                    else asyncio.sleep(0, result=[])
+                ),
             )
             pool = [*pl_tracks, *lib_tracks, *(sim_tracks or [])]
 
         # Graceful fallback across modes if chosen pool was empty
         if not pool:
-            pool = await self._get_library_shuffle_tracks(limit=40)
+            pool = await self._get_library_shuffle_tracks(limit=180, provider_filter=provider_filter)
+        if not pool and provider_filter:
+            # Final fallback ignoring provider filter only if user filter yielded zero tracks
+            pool = await self._get_library_shuffle_tracks(limit=120, provider_filter="")
 
         deduped: list[Track] = []
         seen_uris: set[str] = set()
         for trk in pool:
-            uri = getattr(trk, "uri", None)
-            if not uri or uri in seen_uris or uri.startswith(f"{self.instance_id}://"):
+            resolved_uri = self._resolve_track_uri(trk, provider_filter)
+            if not resolved_uri or resolved_uri in seen_uris or resolved_uri.startswith(f"{self.instance_id}://"):
                 continue
-            seen_uris.add(uri)
-            deduped.append(trk)
+            seen_uris.add(resolved_uri)
+            trk_copy = copy.copy(trk)
+            trk_copy.uri = resolved_uri
+            deduped.append(trk_copy)
 
-        fresh = [t for t in deduped if t.uri not in excluded]
+        # Prioritize healthy tracks with valid artist metadata over [unknown] items
+        known = [t for t in deduped if self._has_known_artist(t)]
+        ordered_pool = known if len(known) >= count else deduped
+
+        fresh = [t for t in ordered_pool if t.uri not in excluded]
         if len(fresh) < count:
-            # Allow recycling earlier songs only when full pool is smaller than needed
-            remaining = [t for t in deduped if t.uri in excluded]
+            remaining = [t for t in ordered_pool if t.uri in excluded]
             random.shuffle(remaining)
             random.shuffle(fresh)
             chosen = [*fresh, *remaining][:count]

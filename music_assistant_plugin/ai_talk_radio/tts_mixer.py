@@ -130,34 +130,31 @@ def _floats_to_pcm(samples: list[float]) -> bytes:
 
 
 def _synthesize_ambient_bed(seconds: float, style: str) -> bytes:
+    """Create a subtle, warm, non-intrusive studio bed (no harsh synth harmonics or fake drums)."""
+    if style == "none":
+        return b""
     total = int(SAMPLE_RATE * seconds)
-    base_freq = 146.83 if style == "party" else 130.81 if style in ("lofi", "ambient") else 110.0
+    base_freq = 110.0 if style in ("news", "ambient") else 130.81 if style == "lofi" else 123.47
     chords = [
-        (base_freq, base_freq * 1.25, base_freq * 1.5),
-        (base_freq * 1.122, base_freq * 1.335, base_freq * 1.68),
-        (base_freq * 0.89, base_freq * 1.122, base_freq * 1.335),
+        (base_freq, base_freq * 1.5),
+        (base_freq * 1.122, base_freq * 1.681),
+        (base_freq * 0.891, base_freq * 1.335),
     ]
     out: list[float] = []
-    bar_samples = SAMPLE_RATE * 4
+    bar_samples = SAMPLE_RATE * 6
+    lp = 0.0
     for i in range(total):
         t = i / SAMPLE_RATE
         bar_idx = (i // bar_samples) % len(chords)
         bar_pos = (i % bar_samples) / bar_samples
-        env = math.sin(min(1.0, bar_pos * 5.0) * math.pi / 2.0) * math.sin(
-            min(1.0, (1.0 - bar_pos) * 5.0) * math.pi / 2.0
+        env = math.sin(min(1.0, bar_pos * 4.0) * math.pi / 2.0) * math.sin(
+            min(1.0, (1.0 - bar_pos) * 4.0) * math.pi / 2.0
         )
         val = 0.0
         for f in chords[bar_idx]:
-            val += math.sin(2.0 * math.pi * f * t) * 0.25
-            val += math.sin(2.0 * math.pi * f * 2.0 * t) * 0.07
-        if style == "party":
-            beat_pos = (t * 2.0) % 1.0
-            kick = math.sin(2.0 * math.pi * (55.0 + 45.0 * math.exp(-beat_pos * 18.0)) * t) * math.exp(-beat_pos * 12.0)
-            val += kick * 0.35
-        elif style == "comedy":
-            pluck_pos = (t * 2.5) % 1.0
-            val += math.sin(2.0 * math.pi * base_freq * 3.0 * t) * math.exp(-pluck_pos * 9.0) * 0.22
-        out.append(max(-0.95, min(0.95, val * env * 0.22)))
+            val += math.sin(2.0 * math.pi * f * t) * 0.35
+        lp += 0.03 * (val - lp)
+        out.append(max(-0.4, min(0.4, lp * env * 0.14)))
     return _floats_to_pcm(out)
 
 
@@ -595,8 +592,9 @@ async def generate_station_broadcast_mp3(
     station_name = str(station.get("name") or "AI Talk Radio")
     station_type = str(station.get("stationType") or "Show")
     lang = str(station.get("language") or "ro-RO")
-    duration_min = max(1, min(10, int(station.get("durationMinutes") or 4)))
-    target_words = max(240, min(900, duration_min * 125))
+    infinite_enabled = bool((station.get("infiniteMode") or {}).get("enabled", True))
+    duration_min = 1 if infinite_enabled else max(1, min(10, int(station.get("durationMinutes") or 4)))
+    target_words = 135 if infinite_enabled else max(240, min(900, duration_min * 125))
     tone = str(station.get("tone") or "Informativ și captivant")
     humor = str(station.get("humorLevel") or "subtle")
     jingle_intro = str(station.get("jingleIntro") or "")
@@ -608,7 +606,7 @@ async def generate_station_broadcast_mp3(
 
     callers_enabled = bool(callers.get("enabled", True)) and int(callers.get("count") or 0) > 0
     caller_names = ", ".join(callers.get("names") or ["Mihai", "Elena", "Vasile"])
-    caller_count = int(callers.get("count") or 3)
+    caller_count = 1 if infinite_enabled else int(callers.get("count") or 3)
 
     cohost_rule = (
         f"- Co-Host in studio: {cohost_name} ({cohost.get('gender', 'Female')}, {cohost_style}). Alternate banter naturally with {dj_name}."
@@ -616,7 +614,7 @@ async def generate_station_broadcast_mp3(
         else "- Single studio host."
     )
     caller_rule = (
-        f"- Include {caller_count} phone callers/interlocutors (prefer names from: {caller_names}). Prefix EVERY caller line with [Male] or [Female] matching their name."
+        f"- Include {caller_count} phone caller/interlocutor (name from: {caller_names}). Prefix EVERY caller line with [Male] or [Female] matching their name."
         if callers_enabled
         else "- Do NOT include phone callers; keep it studio-only."
     )
@@ -628,8 +626,17 @@ async def generate_station_broadcast_mp3(
     ]
     sources_block = "\n".join(configured_sources) if configured_sources else "- General local news & station theme"
 
-    script_prompt = f"""You are writing a complete spoken radio broadcast for "{station_name}" (Format: {station_type}, Language: {lang}).
-Duration target: ~{duration_min} minutes (~{target_words} words).
+    if infinite_enabled:
+        structure_rule = (
+            "2. Keep this opening crisp (~1 minute, ~135 words): welcome listeners, read 2 key headlines from CONFIGURED SOURCES & RESEARCH + live weather/time, then introduce the music playlist coming up right after."
+        )
+    else:
+        structure_rule = (
+            "2. Divide the show into 2-3 news/topic/music segments and place `[NEWS_BREAK]` on its own line between segments."
+        )
+
+    script_prompt = f"""You are writing a spoken radio broadcast for "{station_name}" (Format: {station_type}, Language: {lang}).
+Duration target: ~{duration_min} minute(s) (~{target_words} words).
 Tone: {tone}. Humor level: {humor}.
 Opening jingle/intro idea: {jingle_intro}
 Main DJ / Moderator: {dj_name} ({dj.get('gender', 'Male')}, {dj_style}).
@@ -641,7 +648,7 @@ CONFIGURED SOURCES TO COVER:
 
 Strict Formatting Rules:
 1. Write ONLY spoken dialogue lines in `{lang}` formatted as `SpeakerName: dialogue` (no markdown bullets or stage paragraphs).
-2. Divide the show into 2-3 news/topic/music segments and place `[NEWS_BREAK]` on its own line between segments so music plays between stories.
+{structure_rule}
 3. Explicitly read, summarize, and discuss news/information from the CONFIGURED SOURCES & RESEARCH below (and live weather/time if present). If a website/Facebook page had minimal scraped text, use your Google Search tool (`site:...`) to pull real recent stories from that exact URL/domain.
 
 RESEARCH:
@@ -667,10 +674,9 @@ RESEARCH:
 
     ambient_bed = _synthesize_ambient_bed(30.0, ambient_style) if ambient_style != "none" else b""
     ambience_bed = _synthesize_ambience_pcm(24.0, caller_ambience)
-    default_interlude = _synthesize_interlude_pcm(max(4.0, min(15.0, interlude_secs)), interlude_style)
 
     decoded_ma_interludes: list[bytes] = []
-    if extra_interlude_files:
+    if extra_interlude_files and not infinite_enabled:
         for track_path in extra_interlude_files[:3]:
             with tempfile.TemporaryDirectory(prefix="ma_airadio_trk_") as tdir:
                 out_pcm = os.path.join(tdir, "trk.pcm")
@@ -698,7 +704,7 @@ RESEARCH:
                         decoded_ma_interludes.append(data)
 
     break_indices = {t.index for t in turns if t.index > 0 and t.news_break_before}
-    if not break_indices and len(turns) >= 6:
+    if not break_indices and len(turns) >= 6 and not infinite_enabled:
         host_cands = [t.index for t in turns[3:-1] if not t.is_caller]
         if host_cands:
             mid = len(turns) // 2
@@ -710,19 +716,16 @@ RESEARCH:
     pause_samples = int(SAMPLE_RATE * 0.32)
 
     if ambient_bed:
-        lead_samples = int(SAMPLE_RATE * 0.8)
+        lead_samples = int(SAMPLE_RATE * 0.6)
         lead_slice = _slice_loop_pcm(ambient_bed, lead_samples, 0)
-        chunks.append(_mix_pcm(b"\x00" * (lead_samples * 2), lead_slice, max(0.1, ambient_vol + 0.04)))
+        chunks.append(_mix_pcm(b"\x00" * (lead_samples * 2), lead_slice, min(0.18, max(0.06, ambient_vol * 0.65))))
         host_offset += lead_samples
 
     for i, turn in enumerate(turns):
         raw_pcm = turn_pcms[i]
-        if i in break_indices and interlude_style != "none":
+        if i in break_indices and interlude_style != "none" and decoded_ma_interludes:
             chunks.append(b"\x00" * (int(SAMPLE_RATE * 0.3) * 2))
-            if decoded_ma_interludes:
-                src_song = decoded_ma_interludes[interlude_idx % len(decoded_ma_interludes)]
-            else:
-                src_song = default_interlude
+            src_song = decoded_ma_interludes[interlude_idx % len(decoded_ma_interludes)]
             song_samples = int(SAMPLE_RATE * interlude_secs)
             song_slice = _slice_loop_pcm(src_song, song_samples, interlude_idx * SAMPLE_RATE * 4)
             chunks.append(_mix_pcm(b"\x00" * (song_samples * 2), song_slice, 0.85))
